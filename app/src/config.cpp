@@ -124,7 +124,10 @@ std::string Config::to_json() const {
   json j;
   j["inputs"] = json::array();
   for (unsigned c = 0; c < total; ++c)
-    j["inputs"].push_back({{"gain_db", inputs[c].gain_db}, {"mute", inputs[c].mute}});
+    j["inputs"].push_back({{"gain_db", inputs[c].gain_db},
+                           {"mute", inputs[c].mute},
+                           {"denoise", inputs[c].denoise},
+                           {"mains_hz", inputs[c].mains_hz}});
 
   j["outputs"] = json::array();
   for (const auto& o : outputs) j["outputs"].push_back(output_to_json(o));
@@ -169,6 +172,8 @@ bool Config::from_json(const std::string& text, Config* out, std::string* err) {
       for (size_t i = 0; i < arr.size() && i < kMaxInputs; ++i) {
         c.inputs[i].gain_db = arr[i].value("gain_db", 0.0f);
         c.inputs[i].mute = arr[i].value("mute", false);
+        c.inputs[i].denoise = arr[i].value("denoise", std::string("off"));
+        c.inputs[i].mains_hz = arr[i].value("mains_hz", kMainsDefaultHz);
       }
     }
 
@@ -264,6 +269,10 @@ void Config::apply_to(Control& ctl, unsigned rate) const {
     ctl.inputs[i].gain_db.store(
         std::clamp(inputs[i].gain_db, channels().gain_min_db(i), channels().gain_max_db(i)));
     ctl.inputs[i].mute.store(inputs[i].mute);
+    // A network channel is digital: no mains to hum, nothing for Denoise to do.
+    Denoise d = Denoise::Off;
+    if (!parse_denoise(inputs[i].denoise, &d) || channels().is_net(i)) d = Denoise::Off;
+    ctl.inputs[i].denoise.store(pack_denoise(d, inputs[i].mains_hz));
   }
 
   for (unsigned i = 0; i < kOutputs; ++i) apply_output(outputs[i], ctl.outputs[i]);
@@ -374,6 +383,9 @@ Config Config::from_control(const Control& ctl, const Config& base) {
   for (unsigned i = 0; i < kMaxInputs; ++i) {
     c.inputs[i].gain_db = ctl.inputs[i].gain_db.load();
     c.inputs[i].mute = ctl.inputs[i].mute.load();
+    const uint8_t d = ctl.inputs[i].denoise.load();
+    c.inputs[i].denoise = denoise_name(denoise_level(d));
+    c.inputs[i].mains_hz = denoise_mains_hz(d);
   }
 
   for (unsigned i = 0; i < kOutputs; ++i) c.outputs[i] = output_from_control(ctl.outputs[i]);

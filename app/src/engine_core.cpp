@@ -105,7 +105,50 @@ void EngineCore::size_buffers(unsigned period) {
   gen_ping_.assign(period, 0.0f);
   gen_music_.assign(period, 0.0f);
   gen_.init(rate_);
+  hum_max_ = static_cast<unsigned>(std::lround(rate_ / 50.0));
+  hum_lines_.assign(static_cast<size_t>(kMaxInputs) * 2 * hum_max_, 0.0f);
+  hum_.fill(HumState{});
   identify_frames_ = static_cast<uint64_t>(kIdentifySeconds * rate_);
+}
+
+void EngineCore::hum_filter(unsigned c, float* col, size_t stride, size_t frames) {
+  HumState& h = hum_[c];
+  const uint8_t d = ctl_.inputs[c].denoise.load(std::memory_order_relaxed);
+  if (denoise_level(d) == Denoise::Off || hum_max_ == 0) {
+    h.period = 0;
+    return;
+  }
+  // 96000, 48000 and 44100 all hold a whole number of 50 and 60 Hz periods.
+  const unsigned period = std::min(
+      hum_max_, static_cast<unsigned>(std::lround(rate_ / static_cast<double>(denoise_mains_hz(d)))));
+  float* const xh = hum_lines_.data() + static_cast<size_t>(c) * 2 * hum_max_;
+  float* const yh = xh + hum_max_;
+  if (h.period != period) {  // just switched on, or to the other mains: start from silence
+    if (!h.idle) std::fill(xh, xh + 2 * static_cast<size_t>(hum_max_), 0.0f);
+    h = HumState{period, 0, true};
+  }
+  // y[n] = x[n] - x[n - N] + g y[n - N]
+  unsigned pos = h.pos;
+  bool any = false;
+  for (size_t i = 0; i < frames; ++i) {
+    float& s = col[i * stride];
+    const float x = s;
+    const float y = x - xh[pos] + kHumCombPole * yh[pos];
+    xh[pos] = x;
+    yh[pos] = y;
+    s = y;
+    any |= x != 0.0f;
+    if (++pos == period) pos = 0;
+  }
+  h.pos = pos;
+  // A column gone silent (a device unplugged) would ring its last echoes down into denormals over
+  // a minute or so: once a whole block is zero, drop them. Its output is that silence anyway.
+  if (any) {
+    h.idle = false;
+  } else if (!h.idle) {
+    std::fill(xh, xh + 2 * static_cast<size_t>(hum_max_), 0.0f);
+    h.idle = true;
+  }
 }
 
 void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* out8) {
@@ -154,6 +197,7 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     } else {
       for (size_t i = 0; i < frames; ++i) ring_block[i * total + c] = 0.0f;
     }
+    hum_filter(c, ring_block + c, total, frames);
     if (ring_block != in_all)
       for (size_t i = 0; i < frames; ++i) in_all[i * total + c] = ring_block[i * total + c];
   }
@@ -170,6 +214,11 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
   //
   // A sender that declared its stream un-mixable is left at unity: no slider, here or in
   // alsamixer, may touch a reference stimulus.
+  // Denoise on an ADC channel: the live block, which the outputs are routed from and the capture
+  // delay line carries into the ring, so both get the one filtered signal. (Device columns were
+  // filtered above, as they were read; network channels have no mains to hum.)
+  for (unsigned c = 0; c < lay.local; ++c) hum_filter(c, in_all + c, total, frames);
+
   auto input_gain = [this](unsigned c) {
     const InputControl& in = ctl_.inputs[c];
     if (in.bypass.load(std::memory_order_relaxed)) return 1.0f;

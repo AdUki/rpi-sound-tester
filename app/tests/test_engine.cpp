@@ -286,6 +286,62 @@ void test_input_gain_mute_bypass_and_clamp(unsigned rate) {
   CHECK_EQ(r.generation(), 0u);
 }
 
+// Denoise from Soft up runs an ADC channel through the mains comb in place, upstream of the ring
+// and of every route: once settled (-40 dB takes ~230 mains periods), the hum, its harmonics and a
+// DC offset are gone and a tone between them is untouched. 60 Hz mains is its own comb; a channel
+// with Denoise off is not touched at all.
+void test_denoise_removes_mains_hum(unsigned rate) {
+  BlockRig r(rate);
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Soft, 50));
+  r.ctl.inputs[2].denoise.store(pack_denoise(Denoise::Hard, 60));
+  r.ctl.outputs[0].source.store(input_src(1));
+  auto sig = [rate](uint64_t t, unsigned c) {
+    const double s = static_cast<double>(t) / rate;
+    const double mains = c == 2 ? 60.0 : 50.0;
+    double v = 0.01 + 0.1 * std::sin(kTwoPi * 440.0 * s);
+    for (int h = 1; h <= 9; h += 2) v += (0.3 / h) * std::sin(kTwoPi * h * mains * s + h);
+    return static_cast<float>(v);
+  };
+  const uint64_t settle = 6ull * rate, end = settle + rate;
+  std::vector<float> got1, got2;
+  bool off_untouched = true, routed_filtered = true;
+  while (r.ring.counter() < end) {
+    const uint64_t n = r.block(sig);
+    for (size_t i = 0; i < kPeriod; ++i) {
+      off_untouched &= r.in_at(i, 0) == sig(n + i, 0);
+      routed_filtered &= r.out_at(i, 0) == r.in_at(i, 1);
+      if (n + i >= settle && n + i < end) {
+        got1.push_back(r.in_at(i, 1));
+        got2.push_back(r.in_at(i, 2));
+      }
+    }
+  }
+  // Amplitude of f over exactly one second: every frequency here is a whole number of Hz.
+  auto amp = [rate](const std::vector<float>& v, double f) {
+    double re = 0.0, im = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+      const double w = kTwoPi * f * static_cast<double>(i) / rate;
+      re += v[i] * std::cos(w);
+      im += v[i] * std::sin(w);
+    }
+    return 2.0 * std::hypot(re, im) / static_cast<double>(v.size());
+  };
+  CHECK(off_untouched);
+  CHECK(routed_filtered);
+  CHECK_EQ(got1.size(), static_cast<size_t>(rate));
+  for (const auto& [v, mains] : {std::pair{&got1, 50.0}, std::pair{&got2, 60.0}}) {
+    const double tone = amp(*v, 440.0);
+    double worst = 0.0;
+    for (int h = 1; h <= 9; h += 2) worst = std::max(worst, amp(*v, h * mains) / (0.3 / h));
+    const double dc = amp(*v, 0.0) / 2.0;
+    std::printf("  denoise %.0f Hz: 440 Hz at %.4f of itself, hum at %.1f dB, DC %.2g\n", mains,
+                tone / 0.1, 20.0 * std::log10(worst), dc);
+    CHECK(std::fabs(tone / 0.1 - 1.0) < 0.015);
+    CHECK(worst < 0.01);
+    CHECK(std::fabs(dc) < 1e-4);
+  }
+}
+
 // A change of ctl.net.delay_frames moves the capture axis. The delay line restarts from silence,
 // the generation counts the move exactly once, and from then on the ring's ADC channels are the
 // live ones that many frames late, while the outputs keep playing the live block. Gain is applied
@@ -1273,6 +1329,7 @@ int main() {
     std::printf("  at %u Hz\n", rate);
     test_block_without_a_net_server(rate);
     test_input_gain_mute_bypass_and_clamp(rate);
+    test_denoise_removes_mains_hum(rate);
     test_capture_delay_realigns_the_ring(rate);
     test_capture_delay_shorter_than_a_block(rate);
     test_ping_log_names_where_the_ring_shows_it(rate);

@@ -86,8 +86,14 @@ class CaptureStore {
   // Frozen snapshot only: a live read of up to 2^19 frames would race the writer. With
   // freeze_sample != 0 it reads only the snapshot frozen at that sample, else an error that
   // starts with kSnapshotLost — so a measurement of many windows is never two snapshots.
+  //
+  // denoise_a/_b > 0 (a microphone's Denoise, denoise_strength()): that channel's spectrum is
+  // first weighted by how far each frequency rises above its own steady floor in the window, a
+  // real, zero-phase gain, so the lag is not biased. Stationary noise (hiss, hum, a fan) drops
+  // out and the transients a delay is read from stay. `peak` is then the correlation of the
+  // weighted signals. The tonal test still reads the unweighted window's onsets.
   XcorrResult xcorr(unsigned ch_a, unsigned ch_b, uint64_t start, uint64_t len,
-                    uint64_t freeze_sample = 0);
+                    uint64_t freeze_sample = 0, float denoise_a = 0.0f, float denoise_b = 0.0f);
   static constexpr const char* kSnapshotLost = "the snapshot was resumed or replaced";
 
  private:
@@ -113,6 +119,10 @@ class CaptureStore {
   std::vector<float> fa_, fb_, corr_, env_;
   std::vector<double> cum_a_, cum_b_;  // running energy of each window, for the steady-tone test
   std::vector<std::complex<float>> ca_, cb_, analytic_;
+  // Denoise: the n/2 + 1 bin weights of each channel, and their segment-spectra scratch.
+  void denoise_weights(const float* x, size_t len, float strength, size_t n, std::vector<float>& g);
+  std::vector<float> ga_, gb_, dn_seg_, dn_pow_, dn_col_, dn_gain_;
+  std::vector<std::complex<float>> dn_spec_;
 };
 
 }  // namespace st

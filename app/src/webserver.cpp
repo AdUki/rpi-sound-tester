@@ -797,6 +797,8 @@ void WebServer::install_routes() {
                      {"active", input_active(i)},
                      {"gain_db", d_.ctl.inputs[i].gain_db.load()},
                      {"mute", d_.ctl.inputs[i].mute.load()},
+                     {"denoise", denoise_name(denoise_level(d_.ctl.inputs[i].denoise.load()))},
+                     {"mains_hz", denoise_mains_hz(d_.ctl.inputs[i].denoise.load())},
                      // The sender on this channel asked for its stream to be left alone: gain and
                      // mute are ignored here and in alsamixer until it disconnects.
                      {"bypass", d_.ctl.inputs[i].bypass.load()},
@@ -918,6 +920,7 @@ void WebServer::install_routes() {
           {"net_gain_min_db", kNetGainMinDb},
           {"net_gain_max_db", kNetGainMaxDb},
           {"input_mute", true},
+          {"input_denoise", true},
           {"telemetry_mask", true},
           {"listen_codecs",
            opus_rate_supported(es.rate) ? json::array({"pcm", "opus"}) : json::array({"pcm"})},
@@ -983,7 +986,22 @@ void WebServer::install_routes() {
   });
 
   svr.Put("/api/inputs/:ch", json_channel_route("ch", channels().total(), "no such input",
-      [this](unsigned ch, const json& j, const httplib::Request&, httplib::Response&) {
+      [this](unsigned ch, const json& j, const httplib::Request&, httplib::Response& res) {
+    // Denoise first: a refused one must not leave the gain half-applied.
+    if (j.contains("denoise") || j.contains("mains_hz")) {
+      const uint8_t cur = d_.ctl.inputs[ch].denoise.load();
+      Denoise d = denoise_level(cur);
+      unsigned hz = denoise_mains_hz(cur);
+      if (j.contains("denoise") && !parse_denoise(j["denoise"].get<std::string>(), &d))
+        return send_error(res, 400, "denoise must be off, soft, medium or hard");
+      if (j.contains("mains_hz")) {
+        hz = j["mains_hz"].get<unsigned>();
+        if (hz != 50 && hz != 60) return send_error(res, 400, "mains_hz must be 50 or 60");
+      }
+      if (d != Denoise::Off && channels().is_net(ch))
+        return send_error(res, 400, "a network input is digital: it has no mains hum or room noise to remove");
+      d_.ctl.inputs[ch].denoise.store(pack_denoise(d, hz));
+    }
     if (j.contains("gain_db")) {
       d_.ctl.inputs[ch].gain_db.store(
           std::clamp(j["gain_db"].get<float>(), channels().gain_min_db(ch), channels().gain_max_db(ch)));
@@ -1833,7 +1851,13 @@ void WebServer::install_routes() {
     const unsigned b = j.at("ch_b").get<unsigned>();
     const uint64_t start = j.at("start").get<uint64_t>();
     const uint64_t len = j.at("len").get<uint64_t>();
-    const XcorrResult r = d_.capture.xcorr(a, b, start, len);
+    if (a >= channels().total() || b >= channels().total())
+      return send_error(res, 400, "channel out of range");
+    // Each side's Denoise weighting, unless the caller turns it off for this one measurement.
+    const bool dn = j.value("denoise", true);
+    const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
+    const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;
+    const XcorrResult r = d_.capture.xcorr(a, b, start, len, 0, da, db);
     if (!r.ok) return send_error(res, 400, r.error);
 
     const double c = 343.0;  // speed of sound, m/s
@@ -1841,7 +1865,8 @@ void WebServer::install_routes() {
                         {"lag_ms", r.lag_ms},
                         {"lag_m", r.lag_ms * c / 1000.0},
                         {"confidence", r.confidence},
-                        {"peak", r.peak}});
+                        {"peak", r.peak},
+                        {"denoised", da > 0.0f || db > 0.0f}});
   }));
 
   svr.Get("/api/pings/recent", [this](const httplib::Request&, httplib::Response& res) {
@@ -2688,15 +2713,19 @@ void WebServer::install_routes() {
     if (!cs.frozen) return send_error(res, 503, "not enough captured audio to freeze yet");
 
     const double c = 343.0;  // speed of sound, m/s
+    // Each side's Denoise weighting (a microphone), unless denoise=0 turns it off for this call.
+    const bool dn = !req.has_param("denoise") || req.get_param_value("denoise") != "0";
+    const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
+    const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;
     json out{{"ch_a", a}, {"ch_b", b}, {"a", side_json(a)}, {"b", side_json(b)},
-             {"frozen", was_frozen}};
+             {"frozen", was_frozen}, {"denoised", da > 0.0f || db > 0.0f}};
     if (!resolved.is_null()) out["resolved"] = resolved;
 
     // Two cursors -> one window between them.
     if (req.has_param("cur_x") && req.has_param("cur_y")) {
       const uint64_t x = query_u64(req, "cur_x", 0), y = query_u64(req, "cur_y", 0);
       const uint64_t start = std::min(x, y), len = std::max(x, y) - std::min(x, y);
-      const XcorrResult r = d_.capture.xcorr(a, b, start, len, cs.freeze_sample);
+      const XcorrResult r = d_.capture.xcorr(a, b, start, len, cs.freeze_sample, da, db);
       if (r.error == CaptureStore::kSnapshotLost) return send_snapshot_lost(res);
       if (!was_frozen) d_.capture.resume();
       // A silent channel is a measurement that found nothing; a bad window is the caller's error.
@@ -2779,7 +2808,7 @@ void WebServer::install_routes() {
           continue;
         }
         const uint64_t len = std::min(natural, room);
-        const XcorrResult r = d_.capture.xcorr(a, b, sample, len, cs.freeze_sample);
+        const XcorrResult r = d_.capture.xcorr(a, b, sample, len, cs.freeze_sample, da, db);
         if (!r.ok) {
           skip(r.error);
           continue;
@@ -2835,7 +2864,7 @@ void WebServer::install_routes() {
           ++n_quiet;
           continue;
         }
-        const XcorrResult r = d_.capture.xcorr(a, b, start, win, cs.freeze_sample);
+        const XcorrResult r = d_.capture.xcorr(a, b, start, win, cs.freeze_sample, da, db);
         if (!r.ok) {
           ++s.skipped;
           s.meas.push_back({{"start", start}, {"len", win}, {"skipped", r.error}});

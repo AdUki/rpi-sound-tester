@@ -72,6 +72,12 @@ class EngineCore {
   // Writes the local channels of `ring_out` from `live` delayed by cap_delay_frames_, so that
   // ring index n means the same real-world instant on an ADC channel as on a network channel.
   void apply_capture_delay(size_t frames, const float* live, float* ring_out);
+  // Denoise from Soft up: column `c` of a `stride`-wide block, `col` its first sample, through
+  // the mains-hum comb notch in place (kHumCombPole). Its state is that column's, so it must see
+  // every sample of the column exactly once, upstream of the ring: the live ADC block (which the
+  // capture delay line then carries into the ring) or the device column read off its timeline
+  // (before it is copied to the live block).
+  void hum_filter(unsigned c, float* col, size_t stride, size_t frames);
 
   Control& ctl_;
   RingBuffer& ring_;
@@ -105,6 +111,18 @@ class EngineCore {
   std::vector<float> out8_;
   std::vector<float> sink_block_;  // kMaxSinkWidth wide, one sink at a time
   std::vector<float> gen_sine_, gen_noise_, gen_ping_, gen_music_;
+
+  // The hum comb's delay lines: per column, hum_max_ frames of input then hum_max_ of output
+  // (one 50 Hz period; 60 Hz uses the first rate/60 of each). Allocated once, for every column,
+  // so turning Denoise on never allocates on the audio thread.
+  struct HumState {
+    unsigned period = 0;  // in force: rate / mains Hz; 0 = off, the lines are stale
+    unsigned pos = 0;
+    bool idle = true;     // the lines are all zero (a silent column: nothing to decay into denormals)
+  };
+  std::array<HumState, kMaxInputs> hum_{};
+  std::vector<float> hum_lines_;
+  unsigned hum_max_ = 0;
 };
 
 }  // namespace st

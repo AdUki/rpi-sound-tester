@@ -11,6 +11,7 @@
 #include <limits>
 #include <new>
 
+#include "util/dsp.h"
 #include "util/log.h"
 #include "util/sysinfo.h"
 
@@ -346,8 +347,68 @@ bool CaptureStore::rms_db(unsigned ch, uint64_t start, uint64_t len, double* out
   return true;
 }
 
+void CaptureStore::denoise_weights(const float* x, size_t len, float strength, size_t n,
+                                   std::vector<float>& g) {
+  g.assign(n / 2 + 1, 1.0f);
+  if (strength <= 0.0f) return;
+  // Segments of a power of two in (len / 32, len / 16], half overlapping: some 32-64 of them, so
+  // a ping in one or two leaves the median on the floor.
+  size_t seg = kDenoiseSegMin;
+  while (seg * 2 <= kDenoiseSegMax && seg * 2 * 16 <= len) seg *= 2;
+  const size_t hop = seg / 2;
+  if (len < seg || (len - seg) / hop + 1 < kDenoiseMinSegments) return;  // too short to tell
+  const size_t nseg = (len - seg) / hop + 1;
+  const size_t bins = seg / 2 + 1;
+
+  dn_seg_.resize(seg);
+  dn_spec_.resize(bins);
+  dn_pow_.assign(bins * nseg, 0.0f);  // [bin][segment]
+  const pocketfft::shape_t shape{seg};
+  const pocketfft::stride_t sr{static_cast<ptrdiff_t>(sizeof(float))};
+  const pocketfft::stride_t sc{static_cast<ptrdiff_t>(sizeof(std::complex<float>))};
+  for (size_t s = 0; s < nseg; ++s) {
+    const float* in = x + s * hop;
+    for (size_t i = 0; i < seg; ++i) {
+      const double w = 0.5 - 0.5 * std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(seg));  // Hann
+      dn_seg_[i] = static_cast<float>(w) * in[i];
+    }
+    pocketfft::r2c(shape, sr, sc, 0, pocketfft::FORWARD, dn_seg_.data(), dn_spec_.data(), 1.0f);
+    for (size_t k = 0; k < bins; ++k) dn_pow_[k * nseg + s] = std::norm(dn_spec_[k]);
+  }
+
+  // Per bin, over the segments: the mean (the floor plus whatever came and went) against the
+  // median (the floor), each segment's power first averaged with its two neighbour bins to steady
+  // the estimate. Stationary noise's periodogram has median ~ ln 2 x mean; a tone's is flat.
+  dn_col_.resize(nseg);
+  dn_gain_.resize(bins);
+  for (size_t k = 0; k < bins; ++k) {
+    const size_t lo = k ? k - 1 : 0, hi = std::min(k + 1, bins - 1);
+    double mean = 0.0;
+    for (size_t s = 0; s < nseg; ++s) {
+      float p = 0.0f;
+      for (size_t j = lo; j <= hi; ++j) p += dn_pow_[j * nseg + s];
+      dn_col_[s] = p;
+      mean += p;
+    }
+    mean /= static_cast<double>(nseg);
+    std::nth_element(dn_col_.begin(), dn_col_.begin() + nseg / 2, dn_col_.end());
+    const double med = dn_col_[nseg / 2];
+    dn_gain_[k] = mean > 0.0
+                      ? static_cast<float>(std::clamp(1.0 - strength * med / mean, 0.0, 1.0))
+                      : 0.0f;
+  }
+  // Onto the n-point grid: bin j is j / n cycles per sample, segment bin j * seg / n.
+  for (size_t j = 0; j < g.size(); ++j) {
+    const double pos = static_cast<double>(j) * static_cast<double>(seg) / static_cast<double>(n);
+    const size_t k = std::min(static_cast<size_t>(pos), bins - 1);
+    const size_t k1 = std::min(k + 1, bins - 1);
+    const float f = static_cast<float>(pos - static_cast<double>(k));
+    g[j] = dn_gain_[k] + f * (dn_gain_[k1] - dn_gain_[k]);
+  }
+}
+
 XcorrResult CaptureStore::xcorr(unsigned ch_a, unsigned ch_b, uint64_t start, uint64_t len,
-                                uint64_t freeze_sample) {
+                                uint64_t freeze_sample, float denoise_a, float denoise_b) {
   XcorrResult r;
   if (ch_a >= st::channels().total() || ch_b >= st::channels().total()) {
     r.error = "channel out of range";
@@ -419,6 +480,29 @@ XcorrResult CaptureStore::xcorr(unsigned ch_a, unsigned ch_b, uint64_t start, ui
 
   pocketfft::r2c(shape, sr, sc, 0, pocketfft::FORWARD, fa_.data(), ca_.data(), 1.0f);
   pocketfft::r2c(shape, sr, sc, 0, pocketfft::FORWARD, fb_.data(), cb_.data(), 1.0f);
+
+  // Denoise: weight each spectrum (filter each signal) by its own gain, and normalise `peak` by
+  // the energy that leaves (Parseval over the one-sided spectrum).
+  if (denoise_a > 0.0f || denoise_b > 0.0f) {
+    denoise_weights(fa_.data(), len, denoise_a, n, ga_);
+    denoise_weights(fb_.data(), len, denoise_b, n, gb_);
+    double wa = 0.0, wb = 0.0;
+    for (size_t k = 0; k < ca_.size(); ++k) {
+      ca_[k] *= ga_[k];
+      cb_[k] *= gb_[k];
+      const double m = (k == 0 || k == n / 2) ? 1.0 : 2.0;
+      wa += m * std::norm(ca_[k]);
+      wb += m * std::norm(cb_[k]);
+    }
+    wa /= static_cast<double>(n);
+    wb /= static_cast<double>(n);
+    if (wa <= 1e-9 * ea || wb <= 1e-9 * eb) {
+      r.error = "denoise left nothing to correlate: only steady sound in the window";
+      return r;
+    }
+    ea = wa;
+    eb = wb;
+  }
 
   // conj(A)*B -> r[m] = sum_t a[t]*b[t+m], so a peak at m>0 means ch_b lags ch_a by m.
   for (size_t k = 0; k < ca_.size(); ++k) ca_[k] = std::conj(ca_[k]) * cb_[k];

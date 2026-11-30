@@ -133,6 +133,27 @@ inline constexpr size_t kXcorrMaxFft = 1u << 20;
 inline constexpr float kXcorrTonalShare = 0.93f;
 inline constexpr float kXcorrOnsetRiseDb = 10.0f;
 
+// Denoise (a microphone on an input; InputControl::denoise). From Soft up the engine runs the
+// input through a comb notch at the mains frequency, H(z) = (1 - z^-N) / (1 - g z^-N) with N one
+// mains period: zeros at DC and every harmonic, ~0.3 Hz wide at g = 0.98, +0.09 dB at most in
+// between. On the bench's two USB mics (2026-11-30) hum was 99 % of the noise and this took it
+// from -30 / -44 dBFS to -58: g 0.99 and up already lost the drifting mains (-54..-44), and the
+// notch's echo of a stimulus one period later is 1 - g. Settles with a time constant of
+// 1 / (1 - g) periods (1 s at 50 Hz): -40 dB ~4.6 s after it is switched on. A steady tone on a
+// mains harmonic (1 kHz, 3 kHz) is notched out with the hum; 996.09375 Hz passes.
+inline constexpr float kHumCombPole = 0.98f;
+inline constexpr unsigned kMainsDefaultHz = 50;
+// From Medium up, xcorr weights each frequency by how far it rises above its own steady floor:
+// G = max(0, 1 - k * median / mean) over overlapping segment spectra, per channel, k this
+// strength. Stationary noise (hiss, hum, a fan) has median ~ 0.7 * mean and drops out; a ping or
+// music lifts the mean over the median and stays. On those mics with the hum removed, a -35 dBFS
+// tick 45 ms apart measured right 0/10 unweighted, 2/10 at k = 1, 10/10 at 1.5, 2 and 3.
+inline constexpr float kDenoiseMediumStrength = 1.5f;
+inline constexpr float kDenoiseHardStrength = 3.0f;
+inline constexpr size_t kDenoiseSegMin = 256;   // segment length bounds (power of two); the
+inline constexpr size_t kDenoiseSegMax = 8192;  // window is cut in ~31 overlapping segments
+inline constexpr size_t kDenoiseMinSegments = 5;  // fewer and there is no floor to estimate
+
 inline constexpr unsigned kListenChunkFrames = 4096;
 inline constexpr unsigned kMaxListenStreams = 12;
 

@@ -16,6 +16,20 @@ enum class SourceType : uint8_t { Silence = 0, Input = 1, Gen = 2 };
 enum class GenId : uint8_t { Sine = 0, Noise = 1, Ping = 2, Music = 3, Count = 4 };
 enum class NoiseMode : uint8_t { White = 0, Pink = 1 };
 enum class PingVariant : uint8_t { Tick = 0, Bing = 1, Bong = 2 };
+enum class Denoise : uint8_t { Off = 0, Soft = 1, Medium = 2, Hard = 3 };
+
+// InputControl::denoise: the level in the low two bits, bit 7 set for 60 Hz mains (else 50).
+inline constexpr uint8_t pack_denoise(Denoise d, unsigned mains_hz) {
+  return static_cast<uint8_t>((static_cast<uint8_t>(d) & 3u) | (mains_hz == 60 ? 0x80u : 0u));
+}
+inline constexpr Denoise denoise_level(uint8_t packed) { return static_cast<Denoise>(packed & 3u); }
+inline constexpr unsigned denoise_mains_hz(uint8_t packed) { return (packed & 0x80u) ? 60 : 50; }
+// The noise weighting a delay measurement applies for a level (CaptureStore::xcorr's
+// over-subtraction factor): 0 = none. Soft only removes the hum.
+inline constexpr float denoise_strength(Denoise d) {
+  return d == Denoise::Hard ? kDenoiseHardStrength
+         : d == Denoise::Medium ? kDenoiseMediumStrength : 0.0f;
+}
 
 // An output's source is a compound {type, index}. Kept in ONE atomic: two separate atomics
 // could be observed torn (type already Gen while index is still 5 from an Input source),
@@ -38,7 +52,17 @@ struct InputControl {
   // the gain and the mute above are then ignored for it. Belongs to the stream, so it is never
   // persisted, and never set on an ADC channel.
   std::atomic<bool> bypass{false};
+  // Denoise, for a microphone on this input (local ADC or capture device, never a network
+  // channel): from Soft up the engine strips the mains hum before the ring; from Medium up a
+  // delay measurement against the input also weights out steady background noise. Packed so the
+  // level and the mains frequency are one atomic (pack_denoise); Off keeps the frequency.
+  std::atomic<uint8_t> denoise{pack_denoise(Denoise::Off, kMainsDefaultHz)};
 };
+
+// The xcorr weighting an input's Denoise asks for (0 = none).
+inline float denoise_strength(const InputControl& in) {
+  return denoise_strength(denoise_level(in.denoise.load(std::memory_order_relaxed)));
+}
 
 struct OutputControl {
   std::atomic<uint32_t> source{pack_source(SourceType::Silence, 0)};
@@ -296,6 +320,23 @@ inline bool parse_ping(const std::string& s, PingVariant* out) {
   if (s == "tick") { *out = PingVariant::Tick; return true; }
   if (s == "bing") { *out = PingVariant::Bing; return true; }
   if (s == "bong") { *out = PingVariant::Bong; return true; }
+  return false;
+}
+
+inline const char* denoise_name(Denoise d) {
+  switch (d) {
+    case Denoise::Soft: return "soft";
+    case Denoise::Medium: return "medium";
+    case Denoise::Hard: return "hard";
+    default: return "off";
+  }
+}
+
+inline bool parse_denoise(const std::string& s, Denoise* out) {
+  if (s == "off") { *out = Denoise::Off; return true; }
+  if (s == "soft") { *out = Denoise::Soft; return true; }
+  if (s == "medium") { *out = Denoise::Medium; return true; }
+  if (s == "hard") { *out = Denoise::Hard; return true; }
   return false;
 }
 

@@ -138,6 +138,12 @@ void test_control_round_trip() {
   a.outputs[6].source_index = "music";
   a.music_level_db = -14.0f;
   a.inputs[1].gain_db = 12.0f;
+  a.inputs[2].denoise = "medium";
+  a.inputs[3].denoise = "hard";
+  a.inputs[3].mains_hz = 60;
+  a.inputs[4].denoise = "loud";  // not a level: off
+  // A network channel is digital: Denoise never applies to it, whatever a file says.
+  a.inputs[st::channels().net_base()].denoise = "soft";
   a.noise_mode = "pink";
   a.ping_variant = "bing";
   a.input_map = {1, 0, 2, 3, 4, 5};
@@ -148,6 +154,10 @@ void test_control_round_trip() {
   a.apply_to(ctl, 96000);
 
   CHECK_EQ(ctl.inputs[1].gain_db.load(), 12.0f);
+  CHECK(ctl.inputs[2].denoise.load() == pack_denoise(Denoise::Medium, 50));
+  CHECK(ctl.inputs[3].denoise.load() == pack_denoise(Denoise::Hard, 60));
+  CHECK(denoise_level(ctl.inputs[4].denoise.load()) == Denoise::Off);
+  CHECK(denoise_level(ctl.inputs[st::channels().net_base()].denoise.load()) == Denoise::Off);
   CHECK_EQ(ctl.listen.codec.load(), static_cast<uint8_t>(ListenCodec::Opus));
   CHECK_EQ(ctl.listen.bitrate_kbps.load(), 64);
 
@@ -161,6 +171,11 @@ void test_control_round_trip() {
 
   const Config b = Config::from_control(ctl, a);
   CHECK_EQ(b.inputs[1].gain_db, 12.0f);
+  CHECK_EQ(b.inputs[2].denoise, std::string("medium"));
+  CHECK_EQ(b.inputs[2].mains_hz, 50u);
+  CHECK_EQ(b.inputs[3].denoise, std::string("hard"));
+  CHECK_EQ(b.inputs[3].mains_hz, 60u);
+  CHECK_EQ(b.inputs[4].denoise, std::string("off"));
   CHECK_EQ(b.outputs[2].source_type, std::string("input"));
   CHECK_EQ(b.outputs[2].source_index, std::string("4"));
   CHECK_EQ(b.outputs[2].gain_db, -6.0f);
@@ -328,8 +343,9 @@ void test_old_sink_keys_are_read() {
 // saved its settings has on /data. It must still load to the same routing.
 //
 // tests/data/pi-config-v2.json is what the code wrote for it until the network input count became a
-// setting; pi-config-v3.json is what this code writes, with net.inputs and the ring columns the
-// per-input arrays are laid out for. Both are pinned the same way: a change that alters a single
+// setting; pi-config-v3.json until inputs got Denoise, with net.inputs and the ring columns the
+// per-input arrays are laid out for; pi-config-v4.json is what this code writes, each input's
+// denoise and mains_hz added. All are pinned the same way: a change that alters a single
 // byte of what a Pi reads or writes fails here rather than on a Pi. Like the file a save leaves on
 // /data, none ends in a newline.
 void check_pi_config(const Config& c) {
@@ -363,22 +379,23 @@ void test_the_pi_config_file_still_loads() {
   const std::string v1 = read_file(ST_TEST_DATA_DIR "/pi-config-v1.json");
   const std::string v2 = read_file(ST_TEST_DATA_DIR "/pi-config-v2.json");
   const std::string v3 = read_file(ST_TEST_DATA_DIR "/pi-config-v3.json");
-  CHECK(!v1.empty() && !v2.empty() && !v3.empty());
-  if (v1.empty() || v2.empty() || v3.empty()) return;
+  const std::string v4 = read_file(ST_TEST_DATA_DIR "/pi-config-v4.json");
+  CHECK(!v1.empty() && !v2.empty() && !v3.empty() && !v4.empty());
+  if (v1.empty() || v2.empty() || v3.empty() || v4.empty()) return;
 
   Config c;
   std::string err;
   CHECK(Config::from_json(v1, &c, &err));
   if (!err.empty()) std::cout << "  parse error: " << err << "\n";
   check_pi_config(c);
-  CHECK(same_bytes(c.to_json(), v3));
+  CHECK(same_bytes(c.to_json(), v4));
 
   // The older files read to the same, and every one writes the newest.
-  for (const std::string* text : {&v2, &v3}) {
+  for (const std::string* text : {&v2, &v3, &v4}) {
     Config d;
     CHECK(Config::from_json(*text, &d, &err));
     check_pi_config(d);
-    CHECK(same_bytes(d.to_json(), v3));
+    CHECK(same_bytes(d.to_json(), v4));
   }
 
   // And the way a Pi does both: loaded as the boot defaults, saved again.
@@ -388,7 +405,7 @@ void test_the_pi_config_file_still_loads() {
   ConfigStore store(ST_TEST_DATA_DIR "/pi-config-v1.json", dir);
   const Config loaded = store.load();
   CHECK(store.save(loaded, &err));
-  CHECK(same_bytes(read_file(store.saved_path()), v3));
+  CHECK(same_bytes(read_file(store.saved_path()), v4));
   unlink(store.saved_path().c_str());
   rmdir(dir.c_str());
 }

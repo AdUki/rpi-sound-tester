@@ -560,6 +560,104 @@ void test_window_rejects_out_of_range(double rate) {
   CHECK(!wrapped.ok);
 }
 
+// Two microphones in one room: the same mains hum on both (50 Hz and odd harmonics, -30 dBFS,
+// the bench's USB mics before the comb), each its own hiss (-50 dBFS: theirs after the comb was
+// -58; at -40 this tick is at the limit of what any correlator can find), and a tick (the ping
+// generator's, -26 dBFS peak) once a second, `delay` samples later on the second. Ring sample t
+// carries the tick of source sample t + 4096, like write_delayed.
+void write_mics(RingBuffer& ring, double rate, int64_t delay, uint64_t frames, float tick_peak,
+                bool steady_tone = false) {
+  std::mt19937 rng(99);
+  std::normal_distribution<float> hiss(0.0f, 0.003f);
+  std::vector<float> tick(static_cast<size_t>(0.005 * rate));
+  for (size_t i = 0; i < tick.size(); ++i) {
+    const double t = i / rate;
+    const double env = t < 0.001 ? t / 0.001 : std::exp(-(t - 0.001) / 0.0004);
+    tick[i] = tick_peak * static_cast<float>(env * std::sin(2 * kPi * 3000.0 * t));
+  }
+  const uint64_t every = static_cast<uint64_t>(rate);
+  auto stim = [&](int64_t s) -> float {
+    if (s < 0) return 0.0f;
+    if (steady_tone) return 0.05f * static_cast<float>(std::sin(2 * kPi * 1234.5 * s / rate));
+    const uint64_t k = static_cast<uint64_t>(s) % every;
+    return k < tick.size() ? tick[k] : 0.0f;
+  };
+  auto hum = [&](uint64_t t, double phase) {
+    double v = 0.0;
+    for (int h = 1; h <= 7; h += 2)
+      v += (0.06 / (h * h)) * std::sin(2 * kPi * 50.0 * h * t / rate + phase * h);
+    return static_cast<float>(v);
+  };
+  const unsigned total = st::channels().total();
+  std::vector<float> block(kPeriod * total, 0.0f);
+  for (uint64_t n = 0; n < frames; n += kPeriod) {
+    for (unsigned i = 0; i < kPeriod; ++i) {
+      const uint64_t t = n + i;
+      const int64_t s = static_cast<int64_t>(t) + 4096;
+      block[i * total + 0] = stim(s) + hum(t, 0.0) + hiss(rng);
+      block[i * total + 1] = stim(s - delay) + 0.7f * hum(t, 0.4) + hiss(rng);
+    }
+    ring.write(block.data(), kPeriod);
+  }
+}
+
+// Denoise: under hum and hiss the plain correlation locks onto the hum (it is common to both
+// mics); weighted (Medium, Hard) the tick wins, sample-exact and confident, in a ping window (one
+// tick) and in genie/sync's 16384 sliding window over one. A steady tone is as stationary as the
+// noise: weighted away, it never reads as a trusted lag.
+void test_xcorr_denoise_finds_a_tick_under_hum(double rate) {
+  constexpr int64_t kDelay = 4321;
+  RingBuffer ring(kRingFrames, st::channels().total(), 2 * kPeriod);
+  CaptureStore cap(ring, rate, kPeriod);
+  write_mics(ring, rate, kDelay, 400000, 0.05f);
+  const CaptureStatus cs = cap.freeze(0);
+  CHECK(cs.frozen);
+  // Source tick k sits at ring sample k * rate - 4096: the window of the second, as genie/sync's
+  // ping path takes it (emission to just before the next).
+  const uint64_t every = static_cast<uint64_t>(rate);
+  const uint64_t start = cs.valid_start + every - 4096 - 2000;
+  const XcorrResult plain = cap.xcorr(0, 1, start, every - 4000);
+  CHECK(plain.ok);
+  std::cout << "  mics, plain -> lag " << plain.lag_samples << " (confidence " << plain.confidence
+            << ", peak " << plain.peak << ")\n";
+  CHECK(plain.lag_samples != kDelay);
+  for (const float k : {kDenoiseMediumStrength, kDenoiseHardStrength}) {
+    const XcorrResult r = cap.xcorr(0, 1, start, every - 4000, 0, k, k);
+    CHECK(r.ok);
+    std::cout << "  mics, denoise " << k << " -> lag " << r.lag_samples << " (confidence "
+              << r.confidence << ", peak " << r.peak << ")\n";
+    CHECK(std::llabs(r.lag_samples - kDelay) <= 1);
+    CHECK(r.confidence > 3.0);
+    CHECK(r.peak > kPingMinPeak);
+    // One side only (a mic against a clean reference) weights that side alone.
+    const XcorrResult one = cap.xcorr(0, 1, start, every - 4000, 0, 0.0f, k);
+    CHECK(one.ok);
+    CHECK(std::llabs(one.lag_samples - kDelay) <= 1);
+  }
+  const XcorrResult win = cap.xcorr(0, 1, start + 2000 - 4000, 16384, 0, kDenoiseMediumStrength,
+                                    kDenoiseMediumStrength);
+  CHECK(win.ok);
+  std::cout << "  mics, denoise, 16384 window -> lag " << win.lag_samples << " (confidence "
+            << win.confidence << ")\n";
+  CHECK(std::llabs(win.lag_samples - kDelay) <= 1);
+  CHECK(win.confidence > kSyncMinConfidence);
+
+  RingBuffer tone_ring(kRingFrames, st::channels().total(), 2 * kPeriod);
+  CaptureStore tone_cap(tone_ring, rate, kPeriod);
+  write_mics(tone_ring, rate, 137, 400000, 0.0f, true);
+  const CaptureStatus ts = tone_cap.freeze(0);
+  for (const uint64_t len : {uint64_t{1} << 14, uint64_t{1} << 17}) {
+    const XcorrResult t = tone_cap.xcorr(0, 1, ts.valid_start + 5000, len, 0,
+                                         kDenoiseMediumStrength, kDenoiseMediumStrength);
+    std::cout << "  mics, steady tone, denoise, window " << len << " -> "
+              << (t.ok ? "lag " + std::to_string(t.lag_samples) + " (confidence " +
+                             std::to_string(t.confidence) + ")"
+                       : t.error)
+              << "\n";
+    CHECK(!t.ok || t.confidence < kSyncMinConfidence);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -571,6 +669,7 @@ int main() {
     test_xcorr_ringing_tone_single_burst_is_confident(rate);
     test_xcorr_ringing_tone_train_stays_on_the_true_interval(rate);
     test_xcorr_never_blesses_a_continuous_tone(rate);
+    test_xcorr_denoise_finds_a_tick_under_hum(rate);
     test_xcorr_burst_onset_in_a_short_window(rate);
     test_xcorr_never_blesses_a_harmonic_rich_tone(rate);
     test_xcorr_never_blesses_a_very_low_tone(rate);

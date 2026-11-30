@@ -36,7 +36,7 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
 - `unix_ms` — wall clock (ms since 1970, UTC) at reply time; pair with `engine.samples` to align
   sample indices with a DUT's log. `daemon_uptime_s` (the machine's is `system.uptime_s`).
 - `inputs[]` — `ch`, `name`, `kind`, `label` (console name, "HDMI loopback L"), `active`, `gain_db`,
-  `mute`, `bypass`, `gain_min_db`, `gain_max_db`, `rms_db`, `peak_db`, `tone` (as in `genie/sound`),
+  `mute`, `bypass`, `denoise`, `mains_hz`, `gain_min_db`, `gain_max_db`, `rms_db`, `peak_db`, `tone` (as in `genie/sound`),
   `net` (null except on a network input: `{name, state, transport, rate, format, encoding}` as in
   `GET /api/net`, `rate` = the sender's).
 - `outputs[]` — engine card outputs (empty without one): `ch`, `label` (`OUT 1` for ch 0; sink
@@ -60,7 +60,7 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
 | capture | `capture_max_frames`, `env_column_frames` (frames per envelope column), `pinned_mb` (locked for ring, snapshot, sinks) |
 | listening | `listen_codecs`, `listen_default_codec`, `listen_bitrate_kbps`, `listen_bitrate_min_kbps`, `listen_bitrate_max_kbps`, `opus_rate` |
 | network | `net_port`, `net_delay_ms`, `net_delay_min_ms`, `net_delay_max_ms` |
-| flags | `channel_map`, `sync_watch` (both false without an engine card), `bluetooth` (running), `restart` (`POST /api/system/restart` allowed); always true: `capture_config`, `input_mute`, `telemetry_mask`, `net`, `net_forget` |
+| flags | `channel_map`, `sync_watch` (both false without an engine card), `bluetooth` (running), `restart` (`POST /api/system/restart` allowed); always true: `capture_config`, `input_mute`, `input_denoise`, `telemetry_mask`, `net`, `net_forget` |
 
 **Names** are set only in `config.json`. A network input without one takes its sender's (`thinkpad`,
 `thinkpad (1/2)` for half a stereo stream), with ` (gone)` once disconnected: select NET inputs by
@@ -78,6 +78,18 @@ xcorr and listen streams are all post-gain; muted reads silent everywhere. Range
 clipping); network inputs −60…0 dB (a mixer volume; unity is already full scale). A `mixer off`
 stream (*A PCM the mixer does not touch*) sets `"bypass": true` and ignores gain and mute until it
 ends; the stored gain is kept.
+
+`{"denoise": "medium", "mains_hz": 50}` — for a **microphone** on an ADC or device input (not a
+network one: 400). `off` | `soft` | `medium` | `hard`; `mains_hz` 50 (default) | 60, kept while off.
+- `soft` and up: a comb notch at the mains frequency removes the hum, its harmonics and DC before
+  the ring (everything sees it), ~0.3 Hz wide, ≤ +0.09 dB between notches; −40 dB ~5 s after it is
+  switched on. A steady tone on a mains harmonic (1 kHz, 3 kHz) goes with it (996.09375 Hz passes).
+  The bench's USB mics: hum −30 / −44 dBFS → −58.
+- `medium`, `hard`: also every delay measurement against the input (`capture/xcorr`, `genie/sync`)
+  weights out steady noise first: per frequency, gain `max(0, 1 − k·median/mean)` over ~32–64
+  segment spectra of the window, `k` 1.5 / 3 (zero-phase: no lag bias). Hiss, hum and fans drop
+  out; ticks and music stay. So does a steady stimulus: time with `tick` or music, not noise or a
+  sine.
 
 ## Routing and outputs
 
@@ -368,6 +380,10 @@ paths only).
 ping); a tone with only a few periods in the window reads ~1. A ringing ping (`bing`, `bong`) needs
 its onset inside the window.
 
+`denoise` (default true): each side's Denoise weighting (`medium`/`hard`, see `PUT /api/inputs`);
+false measures without it. The reply's `denoised` says whether any applied; `peak` is then the
+correlation of the weighted signals.
+
 ## Genie helpers
 
 | Question | Endpoint | Answers |
@@ -609,7 +625,7 @@ curl -s -m 30 "$B/api/genie/watch?device=heston&seconds=30" | jq '[.events[] | {
 curl -s -m 75 "$B/api/genie/watch?stream=main&from=now&seconds=60&expect_hz=1000" | jq '.channels[] | {label, counts, link}'
 ```
 
-### `GET /api/genie/sync[?<pair>&mode=&since=&win=&step=&min_confidence=&cur_x=&cur_y=]`
+### `GET /api/genie/sync[?<pair>&mode=&since=&win=&step=&min_confidence=&cur_x=&cur_y=&denoise=0]`
 Delay between two inputs (positive = later on `ch_b`). Pair, one of:
 - `device=`/`stream=` alone — **left vs right** of that sender (members 1 and 2 of the first matching
   run; a mono sender is a 400).
@@ -635,6 +651,8 @@ stream_index}` (last three null on analog inputs) and `resolved`.
   confident pings are the answer. `mode_used` says which.
 
 `since=<sample>` / `since_ms_ago=<ms>` — only markers/windows from then on (echoed as `since`).
+A side with Denoise `medium`/`hard` (a microphone) is weighted as in `capture/xcorr`; `denoise=0`
+measures without it; `denoised` in the reply says whether it applied.
 Snapshot: uses the current freeze if frozen (left frozen), else freezes, measures, resumes
 (`frozen`). It is the Analyze buffer (`capture/config`, 10 s) ending now, `delay_ms` behind a
 sender's wire.

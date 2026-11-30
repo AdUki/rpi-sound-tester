@@ -18,6 +18,9 @@ struct InputConfig {
   // have clipped (so nothing to hide by attenuating) and is digital (so unity is full scale).
   float gain_db = 0.0f;
   bool mute = false;
+  // Denoise level ("off" | "soft" | "medium" | "hard") and the mains it removes (50 | 60 Hz).
+  std::string denoise = "off";
+  unsigned mains_hz = kMainsDefaultHz;
 };
 
 struct OutputConfig {

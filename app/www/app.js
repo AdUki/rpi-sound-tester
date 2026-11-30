@@ -825,12 +825,22 @@ function wireAllBox(grid) {
   syncAllBox(grid);
 }
 
+// Denoise is for a microphone on an input (an analog input or a USB card; a network input is
+// digital and has neither). The hover text of its select says what each level does.
+const DENOISE_HELP = 'For a microphone. Soft: removes mains hum (50 Hz and harmonics, ~5 s to ' +
+  'settle) from this input everywhere: meters, scope, listen, sync. Medium: also, a delay ' +
+  'measurement (Scope, genie/sync) against this input ignores steady background noise (hiss, ' +
+  'fans), so a tick or music can be timed through a poor mic. Hard: suppresses steady noise ' +
+  'harder. Measure with tick or music, not the noise generator or a steady tone: those ' +
+  'are steady too. A steady tone on a mains harmonic (1 kHz) is notched out.';
+
 function buildInputs() {
   loadInputEnabled();
   // A daemon built before input gain existed sends no gain_db; render no slider rather than
   // a control wired to a 404.
   const hasGain = state.inputs.length && state.inputs[0].gain_db !== undefined;
   const hasMute = !!(state.limits && state.limits.input_mute);
+  const hasDenoise = !!(state.limits && state.limits.input_denoise);
   const canForget = !!(state.limits && state.limits.net_forget);
 
   // Rendered for every ring channel, then shown or hidden by applyNetAvailability(); an unused
@@ -874,6 +884,13 @@ function buildInputs() {
         <span id="igainv${i.ch}" class="mono val"></span>
         <span id="igainu${i.ch}"> dB</span></label>` : ''}
       ${hasMute ? `<label><input type="checkbox" id="imute${i.ch}"> Mute</label>` : ''}
+      ${hasDenoise && !isNetInput(i.ch) ? `<label title="${DENOISE_HELP}">Denoise
+        <select id="idn${i.ch}">
+          <option value="off">Off</option>
+          <option value="soft">Soft — mains hum</option>
+          <option value="medium">Medium — + steady noise in sync</option>
+          <option value="hard">Hard — stronger</option>
+        </select></label>` : ''}
       <canvas class="mini" id="spec${i.ch}"></canvas>
     </div>`;
 
@@ -911,6 +928,11 @@ function buildInputs() {
       $('imute' + c).checked = !!i.mute;
       $('imute' + c).onchange = e =>
         put(`/inputs/${c}`, {mute: e.target.checked}).catch(err => toast(err.message));
+    }
+    if ($('idn' + c)) {
+      $('idn' + c).value = i.denoise || 'off';
+      $('idn' + c).onchange = e =>
+        put(`/inputs/${c}`, {denoise: e.target.value}).catch(err => toast(err.message));
     }
     if (!hasGain) return;
     setInputGainLabel(c, i.gain_db);
@@ -3667,6 +3689,8 @@ function syncInputLevels(inputs) {
     }
     const m = $('imute' + i.ch);
     if (m && document.activeElement !== m && m.checked !== !!i.mute) m.checked = !!i.mute;
+    const dn = $('idn' + i.ch);
+    if (dn && i.denoise && document.activeElement !== dn && dn.value !== i.denoise) dn.value = i.denoise;
     applyInputBypass(i);  // after the two above, or restoring the label would undo what it says
   });
 }
