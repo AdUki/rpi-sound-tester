@@ -197,8 +197,12 @@ int main(int argc, char** argv) {
     layout.local = 0;
     layout.outputs = 0;
   }
-  layout.device =
-      std::min(board.device_inputs, st::kMaxInputs - layout.local - st::kNetInputsMin);
+  // The network inputs are a setting and come first, leaving the device inputs at least one stereo
+  // interface's worth; then the device inputs take every column left that RAM still has a ring for
+  // (no fixed count: plug in another card and it gets columns), or at most board.json's cap.
+  const unsigned device_cap = board.device_inputs ? board.device_inputs : st::kMaxInputs;
+  layout.device = std::min({device_cap, st::kDeviceInputsMin,
+                            st::kMaxInputs - layout.local - st::kNetInputsMin});
   const unsigned net_max = st::kMaxInputs - layout.local - layout.device;
   const unsigned net_want =
       std::clamp(net_inputs ? net_inputs : cfg.net_inputs, st::kNetInputsMin, net_max);
@@ -209,6 +213,10 @@ int main(int argc, char** argv) {
     LOG_WARN("{} network inputs asked for, {} fit in this machine's RAM: running with {}",
              net_want, net_fit, layout.net);
   }
+  const unsigned default_columns = layout.local + st::kNetInputsDefault + layout.device;
+  while (layout.total() < st::kMaxInputs && layout.device < device_cap &&
+         ring_frames_for(layout.total() + 1, eopt.rate, mem_avail))
+    ++layout.device;
   st::set_channels(layout);
   LOG_INFO("soundtesterd {} (built {})", st::kBuildGit, st::kBuildTime);
   LOG_INFO("board: {}; {} Hz, period {}; {} local inputs, {} outputs, {} network inputs, {} for "
@@ -239,10 +247,10 @@ int main(int argc, char** argv) {
   st::Control ctl;
   cfg.apply_to(ctl, eopt.rate);
 
-  // As long as RAM allows with these columns: the full ring unless more network inputs were asked
-  // for than it leaves room for. The default layout always gets the full one, as it always has.
+  // As long as RAM allows with these columns: the full ring unless the inputs leave no room for
+  // it. A layout no wider than the default always gets the full one, as it always has.
   size_t ring_frames = ring_frames_for(layout.total(), eopt.rate, mem_avail);
-  if (ring_frames == 0 || layout.net <= st::kNetInputsDefault) ring_frames = st::kRingFrames;
+  if (ring_frames == 0 || layout.total() <= default_columns) ring_frames = st::kRingFrames;
   if (ring_frames < st::kRingFrames) {
     LOG_INFO("ring shortened to {:.1f} s to fit {} inputs in RAM", ring_frames / double(eopt.rate),
              layout.total());

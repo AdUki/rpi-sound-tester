@@ -253,6 +253,7 @@ void Devices::scan() {
       column_used_[in.first + c] = true;
       engine_.set_input_timeline(in.first + c, &in.in->timeline(c));
     }
+    note_device_columns(in.first + count - channels().device_base());
     in.in->start();
     LOG_INFO("input: {} ({}, {}) on columns {}-{}", in.id, in.label, d.alsa, in.first,
              in.first + count - 1);

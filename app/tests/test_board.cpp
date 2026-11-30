@@ -48,9 +48,9 @@ void test_the_shipped_boards() {
   // No engine card: a timer paces it, and the HDMI output is a sink like any other.
   CHECK(vim3l.engine_device.empty());
   CHECK_EQ(vim3l.rate, 48000u);
-  // Room for the HDMI loopback and a stereo USB interface; the Pi's default, one stereo device.
-  CHECK_EQ(vim3l.device_inputs, 4u);
-  CHECK_EQ(pi.device_inputs, 2u);
+  // No cap on device inputs: they get every column the network inputs leave.
+  CHECK_EQ(vim3l.device_inputs, 0u);
+  CHECK_EQ(pi.device_inputs, 0u);
   const DeviceHint* hdmi = vim3l.hint("G12BKHADASVIM3L,0");
   CHECK(hdmi && hdmi->hdmi && !hdmi->hidden);
   CHECK(vim3l.hint("G12BKHADASVIM3L,1") && vim3l.hint("G12BKHADASVIM3L,1")->hidden);

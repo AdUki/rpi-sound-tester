@@ -276,7 +276,9 @@ void Analysis::run() {
     std::lock_guard<std::mutex> lock(m_);
     snap_.sample = now;
 
-    for (unsigned ch = 0; ch < st::channels().total(); ++ch) {
+    // Device columns no device has been on yet hold only zeros: no meters or spectra for them.
+    const unsigned live = st::channels().device_base() + st::device_columns_in_use();
+    for (unsigned ch = 0; ch < live; ++ch) {
       if (ring_.read_channel(now - span, span, ch, mbuf.data())) {
         update_meters(ch, mbuf.data(), span, rms_frames, now);
       }

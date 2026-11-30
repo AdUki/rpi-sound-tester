@@ -75,7 +75,8 @@ Rules:
   (NEON). Never `-ffast-math`: analysis relies on NaN/Inf guards.
 - Unopenable card/device is never fatal: retry, report in `/api/state`.
 - Channel counts are runtime (`channel_layout.h`, `channels()`, set in main before threads):
-  `[engine inputs (6|0) | NET n | device inputs (board.json)]`, n = `net.inputs` (config.json,
+  `[engine inputs (6|0) | NET n | device inputs (the rest up to 32, RAM permitting; board.json
+  `device_inputs` caps)]`, n = `net.inputs` (config.json,
   default 6, changes only across restart; `Config::remap_columns` moves saved per-column
   settings). Arrays sized `kMaxInputs` (32); loops/strides use `channels().total()`.
 

@@ -278,12 +278,16 @@ inline constexpr int kSinkRtPriority = 60;
 //
 // A USB interface's inputs, the VIM3L's HDMI loopback: captured on the device's own thread and
 // clock, and placed on the engine's axis through a trimmed converter, into ring columns reserved for
-// them at startup (board.json's device_inputs).
+// them at startup: every column the network inputs leave, as far as RAM goes. Analysis skips the
+// ones no device has been on yet.
 //
 // While any is bound the capture axis is held back at least this much, so a frame captured now has
 // arrived before the ring reads it: the driver's period and queue, the converter's chunk and the
 // timeline's guard of two engine blocks all fit in it.
 inline constexpr unsigned kDeviceInputDelayMs = 150;
+// Device-input columns the network inputs always leave free, one stereo interface's worth. How many
+// there are past that is down to RAM (main.cpp) and board.json's optional device_inputs cap.
+inline constexpr unsigned kDeviceInputsMin = 2;
 // The capture PCM's own buffering: short periods, so a frame waits in the driver as little as
 // possible, and enough of them to ride out a stall of its thread.
 inline constexpr unsigned kInputPeriodMs = 10;

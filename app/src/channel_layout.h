@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "constants.h"
 
 namespace st {
@@ -41,5 +43,20 @@ inline ChannelLayout g_channels;
 // until then, and in a test that does not set one, it is the Octo's.
 inline const ChannelLayout& channels() { return detail::g_channels; }
 inline void set_channels(const ChannelLayout& layout) { detail::g_channels = layout; }
+
+// How many device-input columns, from device_base(), a device has been put on so far. Columns are
+// handed out first-fit and never given back (an unplugged device keeps its own), so this only
+// grows; past it nothing has ever been captured, and analysis need not look.
+namespace detail {
+inline std::atomic<unsigned> g_device_in_use{0};
+}
+inline unsigned device_columns_in_use() {
+  return detail::g_device_in_use.load(std::memory_order_relaxed);
+}
+inline void note_device_columns(unsigned end) {
+  unsigned cur = detail::g_device_in_use.load(std::memory_order_relaxed);
+  while (end > cur && !detail::g_device_in_use.compare_exchange_weak(cur, end)) {
+  }
+}
 
 }  // namespace st

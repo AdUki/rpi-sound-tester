@@ -6,7 +6,8 @@ or IP: mDNS (`soundtester.local`) does not resolve everywhere. Bodies are JSON e
 **Inputs**, in index order: the **engine card**'s (`kind` `local`: on a Pi the Octo's 6 ADCs, IN 1–6
 = inputs 0–5; its 8 DACs are outputs 0–7, OUT 1–8), then **network** inputs (`net`, NET 1–6 by
 default: inputs 6–11 on a Pi, 0–5 on a VIM3L), then **device** inputs (`device`: columns for capture
-devices found at runtime; board.json `device_inputs`, 2 on a Pi, 4 on a VIM3L). The engine card paces
+devices found at runtime: every column up to 32 that the network inputs leave and RAM has a ring for,
+or at most board.json `device_inputs`; columns no device has been on read `active` false). The engine card paces
 everything; a board without one (VIM3L) runs on a timer and has no local inputs or outputs. Any input
 index works everywhere. Counts: `limits.inputs_local`, `inputs_device`, `inputs_total`, `outputs`.
 Indexes are fixed for the daemon's life and meter/envelope arrays carry every input; `active` (false
