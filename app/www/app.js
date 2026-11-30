@@ -37,6 +37,9 @@ const NOUT = 8;
 // Per ring column, from state.inputs: `local` | `net` | `device`, what the daemon calls it, and
 // whether a device is on it. An older daemon sends no kind: its columns past the ADCs are network.
 const inputKind = [], inputNames = [], deviceActive = [];
+// Columns of an unplugged device. The daemon keeps them, and the device's routing, for when it is
+// plugged back in; the console shows nothing of it meanwhile.
+const deviceGone = [];
 let NET_BASE = 6;
 const isNetInput = ch => (inputKind[ch] ? inputKind[ch] === 'net' : ch >= NIN_LOCAL);
 
@@ -51,7 +54,7 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
 // which is the user's own show/hide preference and must not be overwritten by a sender appearing.
 const netAvailable = [];
 const inputAvailable = ch => isNetInput(ch) ? netAvailable[ch - NET_BASE] === true
-  : inputKind[ch] === 'device' ? deviceActive[ch] === true : true;
+  : inputKind[ch] === 'device' ? deviceActive[ch] === true && !deviceGone[ch] : true;
 // What the console calls an input, everywhere it names one (cards, pickers, scope lanes, captions):
 // the daemon's label — IN n for the engine card, NET n, or the device's own ("HDA Intel PCH:
 // ALC897 Analog L") — so one input never reads as "IN 13" in one place and its card name in
@@ -60,6 +63,15 @@ const inputAvailable = ch => isNetInput(ch) ? netAvailable[ch - NET_BASE] === tr
 const inputText = ch => inputNames[ch] ||
   (isNetInput(ch) ? `NET ${ch - NET_BASE + 1}` : `IN ${ch + 1}`);
 const inputLabel = ch => esc(inputText(ch));
+
+// Marks the columns of every unplugged device in state.sources.
+function applyDeviceGone(sources) {
+  deviceGone.length = 0;
+  (sources || []).forEach(h => {
+    if (h.present !== false) return;
+    for (let c = h.first; c < h.first + h.channels; c++) deviceGone[c] = true;
+  });
+}
 
 // Takes each column's kind, label and whether a device is on it from state.inputs. True when a
 // device input came or went, which is when the cards and lanes need building again.
@@ -868,7 +880,7 @@ function buildInputs() {
   // own grid so they read as a separate class of input rather than as IN 7 and IN 8. A device's
   // inputs get a section of their own, titled after the device, so a card in it needs only its
   // channel ("L", "R", "3"); the full label stays the hover text.
-  const srcs = (state.sources || []).filter(s => s.channels > 0);
+  const srcs = (state.sources || []).filter(s => s.channels > 0 && s.present !== false);
   const srcOf = ch => srcs.find(s => ch >= s.first && ch < s.first + s.channels);
   const cardName = ch => {
     const s = srcOf(ch), pre = s ? esc(s.label) + ' ' : '';
@@ -916,7 +928,7 @@ function buildInputs() {
 
   $('inputs').innerHTML = state.inputs.filter(i => !isNetInput(i.ch) && !srcOf(i.ch)).map(card).join('');
   // No engine card (a VIM3L), or every column a device's: no empty "Inputs" heading.
-  $('localsec').hidden = !$('inputs').children.length;
+  $('localsec').hidden = ![...$('inputs').children].some(c => !c.hidden);
   $('devinputs').innerHTML = srcs.map(s => `
     <div id="devsec${s.first}">
       <h2 title="${esc(s.id)}">${esc(s.label)} inputs
@@ -1140,14 +1152,19 @@ function sinkDesc(h) {
               'constant — calibrate it once with a ping looped from it into an input.'};
 }
 
-const sinkIds = list => (list || []).map(h => h.id).join('\n');
-const sourceIds = list => (list || []).map(h => `${h.id}@${h.first}`).join('\n');
+// An unplugged device (`present` false) keeps its sink and columns in the daemon but gets no section
+// here: these keys change when one goes or comes back, which rebuilds the sections.
+const presentOnly = list => (list || []).filter(h => h.present !== false);
+const sinkIds = list => presentOnly(list).map(h => h.id).join('\n');
+const sourceIds = list => presentOnly(list).map(h => `${h.id}@${h.first}`).join('\n');
 
 // Takes a fresh /state's devices: builds the sections of sinks that appeared, and the cards and
 // lanes of device inputs that did, and updates the rest in place.
 function applyStructure(s2) {
   state.devices = s2.devices;
+  const sourcesChanged = sourceIds(s2.sources) !== sourceIds(state.sources);
   state.sources = s2.sources;
+  applyDeviceGone(s2.sources);
   if (sinkIds(s2.sinks) !== sinkIds(state.sinks)) {
     state.sinks = s2.sinks;
     buildSinks();
@@ -1157,7 +1174,7 @@ function applyStructure(s2) {
       if (sink) applySink(sink, h);
     });
   }
-  if (applyInputMeta(s2.inputs)) {
+  if (applyInputMeta(s2.inputs) || sourcesChanged) {
     state.inputs = s2.inputs;
     buildInputs();
     buildLanes();
@@ -1190,7 +1207,7 @@ function wireSyncBox(el, path, done) {
 }
 
 function buildSinks() {
-  const list = state.sinks || [];
+  const list = presentOnly(state.sinks);
   sinks = list.map(sinkDesc);
   $('sinks').innerHTML = sinks.map(k => `
     <div id="${k.k}sec">
@@ -4005,6 +4022,7 @@ api('/state').then(s => {
   NIN = s.limits.inputs_total || s.inputs.length || 6;
   NIN_LOCAL = s.limits.inputs_local ?? NIN;
   applyInputMeta(s.inputs);
+  applyDeviceGone(s.sources);
   for (let c = 0; c < NIN; c++) {
     if (!isNetInput(c)) continue;
     const inp = s.inputs[c];
