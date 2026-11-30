@@ -44,6 +44,7 @@ bool load_board(const std::string& path, Board* out, std::string* err) {
         h.hidden = d.value("hidden", h.hidden);
         h.output_delay_ms = d.value("output_delay_ms", h.output_delay_ms);
         h.input_delay_ms = d.value("input_delay_ms", h.input_delay_ms);
+        h.channels = d.value("channels", h.channels);
         b.devices[id] = h;
       }
     }

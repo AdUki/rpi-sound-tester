@@ -44,6 +44,8 @@ void test_the_shipped_boards() {
   CHECK_EQ(pi.period, 1024u);
   CHECK_EQ(pi.capture_channels, 8u);
   CHECK(pi.hint("b1,0") && pi.hint("b1,0")->label == "HDMI");
+  // The 3.5 mm jack is stereo, whatever bcm2835 offers.
+  CHECK(pi.hint("Headphones,0") && pi.hint("Headphones,0")->channels == 2u);
 
   // No engine card: a timer paces it, and the HDMI output is a sink like any other.
   CHECK(vim3l.engine_device.empty());

@@ -17,6 +17,9 @@ struct DeviceHint {
   // HDMI and line out). The operator's sync delay adds to it.
   float output_delay_ms = 0.0f;
   float input_delay_ms = 0.0f;
+  // The most playback channels the board wires out, 0 for what the driver offers: the Pi's 3.5 mm
+  // jack is stereo, though bcm2835 accepts up to eight.
+  unsigned channels = 0;
 };
 
 // The board, as /etc/soundtester/board.json describes it: the part of the setup that belongs to

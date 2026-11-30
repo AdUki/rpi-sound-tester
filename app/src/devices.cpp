@@ -137,8 +137,10 @@ SinkDevice Devices::sink_device(const PcmDevice& pcm, unsigned pcms_on_card) con
   // layouts whatever the probe says: what an HDMI driver accepts follows the display attached at
   // the time, and one that cannot take a layout says so when it is opened.
   const PcmCaps caps = probe_pcm(pcm.alsa, false);
-  d.layouts = d.hdmi ? sink_layouts(true, 1, kMaxSinkWidth)
-                     : sink_layouts(false, caps.min_channels, caps.max_channels);
+  const unsigned wired = hint && hint->channels ? hint->channels : kMaxSinkWidth;
+  d.layouts = d.hdmi ? sink_layouts(true, 1, std::min(wired, kMaxSinkWidth))
+                     : sink_layouts(false, std::min(caps.min_channels, wired),
+                                    std::min(caps.max_channels, wired));
   d.rates = caps.rates;
   d.probed = caps.probed;
   return d;

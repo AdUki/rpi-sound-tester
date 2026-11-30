@@ -137,7 +137,7 @@ PipeWire's config.**
 `yocto/conf/boards/<board>.conf` (bitbake settings). Profile → `app/config/boards/<profile>.json`
 → `/etc/soundtester/board.json`, the daemon's only per-board data: engine card (none on VIM3L),
 `capture_channels`, rate/period/periods (patched from `SOUNDTESTER_RATE/PERIOD`), `device_inputs`,
-`bluetooth`, optional labels, `hdmi`/`hidden` flags, `output_delay_ms`/
+`bluetooth`, optional labels, `hdmi`/`hidden` flags, `channels` (wired), `output_delay_ms`/
 `input_delay_ms` (built-in sync calibration) per device id. `make run` loads it (`--board`).
 - Builds in `yocto/build-<board>/`; Makefile writes `bblayers.conf` and `auto.conf` (MACHINE,
   `require` board conf by absolute path).
