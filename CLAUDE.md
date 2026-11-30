@@ -5,7 +5,9 @@ User-facing setup, image build, flashing: README.md.
 Read-only audio bench tester: Raspberry Pi 3 (only Pi; never Pi 5) + Audio Injector Octo (CS42448,
 6 in / 8 out, 96 kHz S32_LE), or Khadas VIM3L (no card). C++17 daemon `soundtesterd` serves a
 vanilla-JS console. Pi kernel pinned to **5.15.92** (Octo gives only noise on every 6.x): do not
-bump.
+bump. The Octo's TDM slot rotation is fixed in the kernel (patches 0004/0005: the FPGA clocks stop
+at each start and restart, mult lines in one write, once both linked directions are enabled):
+every start lands on slot 0. It relies on the `snd_pcm_link()`ed start and `non-stop-clocks`.
 
 ## Commands
 

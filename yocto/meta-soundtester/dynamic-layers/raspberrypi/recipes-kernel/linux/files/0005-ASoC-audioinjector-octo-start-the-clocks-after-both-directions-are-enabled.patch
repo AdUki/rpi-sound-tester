@@ -1,0 +1,284 @@
+From 0000000000000000000000000000000000000005 Mon Sep 17 00:00:00 2001
+From: Sound Tester <soundtester@invalid>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH] ASoC: audioinjector-octo: start the clocks after both
+ directions are enabled
+
+The Octo's FPGA is the clock master of the codec and of the Pi. It sends
+each 8-slot TDM frame to the Pi as four 2-channel I2S frames, and the
+Pi's I2S block, a clock slave, starts on whichever of the four comes next
+after it is enabled. The machine driver starts the clocks in the link
+trigger, before the core enables the CPU DAI, and with non-stop-clocks
+they never stop at all. So every stream start puts the inputs and the
+outputs on a random pair of slots, independently of each other. Capture
+can then put two of the six ADCs into the two slots that carry no data,
+and the OUT->IN latency changes from one start to the next. This is the
+card's long-standing "TDM slot rotation" (Audio-Injector/Octo issues 1,
+8, 36 and 54).
+
+Stop the clocks in the link trigger instead, unless the other direction
+is already running on them, and start them again from a second codec DAI
+on the link, "audioinjector-octo-clocks", which the core triggers after
+the CPU DAI. When capture and playback are linked, the first direction
+leaves the restart to the second, so both are enabled before the first
+frame and both begin on slot 0. STOP now also waits for both directions
+before it stops the clocks. It used to stop them under a direction that
+was still running.
+
+non-stop-clocks now only keeps the clocks running between streams.
+bcm2835-i2s needs them then, to clear its FIFOs in prepare.
+
+Two inputs that are wired to outputs read digital silence after a start:
+
+    {"label":"IN 3","playing":false,"rms_db":-120.0,"hz":4.5886454582214355,"v":false}
+    {"label":"IN 4","playing":false,"rms_db":-120.0,"hz":4.5886454582214355,"v":false}
+
+Steps to reproduce:
+1. Loop some of the Octo's outputs into its inputs and play a sine on
+   every output.
+2. Run `systemctl restart soundtesterd` on the board.
+3. Run `curl -s "http://soundtester/api/genie/sound?kind=local"`. On most
+   restarts the sine shows on other inputs than before, and often two
+   inputs read -120 dB.
+
+Upstream-Status: Inappropriate [out-of-tree vendor driver]
+
+---
+--- a/sound/soc/bcm/audioinjector-octo-soundcard.c
++++ b/sound/soc/bcm/audioinjector-octo-soundcard.c
+@@ -20,6 +20,7 @@
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/spinlock.h>
+ 
+ #include <sound/core.h>
+ #include <sound/soc.h>
+@@ -31,6 +32,25 @@
+ static unsigned int audioinjector_octo_rate;
+ static bool non_stop_clocks;
+ 
++/*
++ * The FPGA is the clock master of both the codec and the Pi, and it clocks
++ * one 8-slot TDM frame as four 2-channel I2S frames on the Pi's side. The
++ * Pi's I2S block, a clock slave, starts a direction on whatever I2S frame
++ * comes next after it is enabled, and nothing tells it which of the four
++ * opens the TDM frame. If the clocks are running when a stream starts, each
++ * direction lands on one of the four at random: channels move by a pair or
++ * more on every start, independently in capture and playback, and capture
++ * can put two ADCs in the two slots that carry no data.
++ *
++ * So start from stopped clocks: the link trigger stops them before the CPU
++ * DAI is enabled, and the "clocks" codec DAI below, which the core triggers
++ * after the CPU DAI, starts them again. Both directions of a linked start
++ * then begin on the FPGA's first frame, slot 0, every time.
++ */
++static DEFINE_SPINLOCK(octo_clock_lock);
++static unsigned int octo_streams;	/* BIT(stream) of the directions started */
++static bool octo_clocks_on;
++
+ static const unsigned int audioinjector_octo_rates[] = {
+ 	96000, 48000, 32000, 24000, 16000, 8000, 88200, 44100, 29400, 22050, 14700,
+ };
+@@ -131,22 +151,15 @@
+ 	}
+ }
+ 
+-static int audioinjector_octo_trigger(struct snd_pcm_substream *substream,
+-								int cmd){
++/* Set the FPGA's rate select lines: the clocks at the stream's rate, or stopped */
++static void audioinjector_octo_set_clocks(bool on)
++{
+ 	DECLARE_BITMAP(mult, 4);
+ 
+-	memset(mult, 0, sizeof(mult));
+-
+-	switch (cmd) {
+-	case SNDRV_PCM_TRIGGER_STOP:
+-	case SNDRV_PCM_TRIGGER_SUSPEND:
+-	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+-		if (!non_stop_clocks)
+-			break;
+-		fallthrough;
+-	case SNDRV_PCM_TRIGGER_START:
+-	case SNDRV_PCM_TRIGGER_RESUME:
+-	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++	if (!mult_gpios)
++		return;
++	bitmap_zero(mult, 4);
++	if (on) {
+ 		switch (audioinjector_octo_rate) {
+ 		case 96000:
+ 			__assign_bit(3, mult, 1);
+@@ -183,19 +196,129 @@
+ 		case 8000:
+ 			__assign_bit(3, mult, 1);
+ 			break;
+-		default:
+-			return -EINVAL;
+ 		}
+-		break;
++	}
++	/* One write when the GPIO chip can: no passing through other rates */
++	gpiod_set_array_value(mult_gpios->ndescs, mult_gpios->desc,
++			      mult_gpios->info, mult);
++	octo_clocks_on = on;
++}
++
++static int audioinjector_octo_trigger(struct snd_pcm_substream *substream,
++								int cmd){
++	const unsigned int self = BIT(substream->stream);
++	unsigned long flags;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		spin_lock_irqsave(&octo_clock_lock, flags);
++		/*
++		 * Called before the CPU DAI is enabled. Unless the other
++		 * direction is already streaming on them, stop the clocks so
++		 * that the I2S block waits for the first frame.
++		 */
++		if (!(octo_streams & ~self) && octo_clocks_on)
++			audioinjector_octo_set_clocks(false);
++		octo_streams |= self;
++		spin_unlock_irqrestore(&octo_clock_lock, flags);
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		spin_lock_irqsave(&octo_clock_lock, flags);
++		octo_streams &= ~self;
++		/* Never under the other direction, which still needs them */
++		if (!octo_streams && !non_stop_clocks && octo_clocks_on)
++			audioinjector_octo_set_clocks(false);
++		spin_unlock_irqrestore(&octo_clock_lock, flags);
++		return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+-	gpiod_set_array_value_cansleep(mult_gpios->ndescs, mult_gpios->desc,
+-				       NULL, mult);
++}
++
++/*
++ * The clocks DAI: triggered after the CPU DAI, so the I2S block is already
++ * waiting for its first frame when the clocks start. When the other
++ * direction is linked to this one and still to be started by this same
++ * group trigger, it is left to that direction's trigger, so that both are
++ * enabled first and start on the same frame.
++ */
++static int audioinjector_octo_clocks_trigger(struct snd_pcm_substream *substream,
++					     int cmd, struct snd_soc_dai *dai)
++{
++	struct snd_pcm_substream *other =
++		substream->pcm->streams[!substream->stream].substream;
++	unsigned long flags;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		break;
++	default:
++		return 0;
++	}
+ 
++	spin_lock_irqsave(&octo_clock_lock, flags);
++	/*
++	 * In one group trigger every substream keeps its old state until all
++	 * are triggered, and the group's locks are all held: the other one is
++	 * still to come if it is linked here, not started yet, and in the same
++	 * state as this one.
++	 */
++	if (!(snd_pcm_stream_linked(substream) && other &&
++	      other->group == substream->group && other->runtime &&
++	      !(octo_streams & BIT(other->stream)) &&
++	      other->runtime->status->state ==
++			substream->runtime->status->state) &&
++	    !octo_clocks_on)
++		audioinjector_octo_set_clocks(true);
++	spin_unlock_irqrestore(&octo_clock_lock, flags);
+ 	return 0;
+ }
+ 
++static const struct snd_soc_dai_ops audioinjector_octo_clocks_ops = {
++	.trigger = audioinjector_octo_clocks_trigger,
++};
++
++#define AUDIOINJECTOR_OCTO_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | \
++				    SNDRV_PCM_FMTBIT_S20_3LE | \
++				    SNDRV_PCM_FMTBIT_S24_LE | \
++				    SNDRV_PCM_FMTBIT_S32_LE)
++
++/* Accepts whatever the CPU DAI and the codec agree on */
++static struct snd_soc_dai_driver audioinjector_octo_clocks_dai = {
++	.name = "audioinjector-octo-clocks",
++	.playback = {
++		.stream_name = "Clocks Playback",
++		.channels_min = 1,
++		.channels_max = 8,
++		.rates = SNDRV_PCM_RATE_CONTINUOUS,
++		.rate_min = 8000,
++		.rate_max = 192000,
++		.formats = AUDIOINJECTOR_OCTO_FORMATS,
++	},
++	.capture = {
++		.stream_name = "Clocks Capture",
++		.channels_min = 1,
++		.channels_max = 8,
++		.rates = SNDRV_PCM_RATE_CONTINUOUS,
++		.rate_min = 8000,
++		.rate_max = 192000,
++		.formats = AUDIOINJECTOR_OCTO_FORMATS,
++	},
++	.ops = &audioinjector_octo_clocks_ops,
++};
++
++static const struct snd_soc_component_driver audioinjector_octo_clocks = {
++	.name = "audioinjector-octo-clocks",
++	/* Its device is the card's: a reference taken at bind would pin the module */
++	.module_get_upon_open = 1,
++};
++
+ static struct snd_soc_ops audioinjector_octo_ops = {
+ 	.startup	= audioinjector_octo_startup,
+ 	.shutdown	= audioinjector_octo_shutdown,
+@@ -205,7 +328,8 @@
+ 
+ SND_SOC_DAILINK_DEFS(audioinjector_octo,
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()),
+-	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "cs42448")),
++	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "cs42448"),
++			   COMP_CODEC(NULL, "audioinjector-octo-clocks")),
+ 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
+ static struct snd_soc_dai_link audioinjector_octo_dai[] = {
+@@ -305,8 +429,9 @@
+ 			dai->cpus->of_node = i2s_node;
+ 			dai->platforms->name = NULL;
+ 			dai->platforms->of_node = i2s_node;
+-			dai->codecs->name = NULL;
+-			dai->codecs->of_node = codec_node;
++			dai->codecs[0].name = NULL;
++			dai->codecs[0].of_node = codec_node;
++			dai->codecs[1].of_node = pdev->dev.of_node;
+ 		} else
+ 			if (!i2s_node) {
+ 				dev_err(&pdev->dev,
+@@ -319,6 +444,14 @@
+ 			}
+ 	}
+ 
++	ret = devm_snd_soc_register_component(&pdev->dev,
++					      &audioinjector_octo_clocks,
++					      &audioinjector_octo_clocks_dai, 1);
++	if (ret) {
++		dev_err(&pdev->dev, "registering the clocks DAI failed (%d)\n", ret);
++		return ret;
++	}
++
+ 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+ 	if (ret != 0)
+ 		dev_err(&pdev->dev, "snd_soc_register_card failed (%d)\n", ret);

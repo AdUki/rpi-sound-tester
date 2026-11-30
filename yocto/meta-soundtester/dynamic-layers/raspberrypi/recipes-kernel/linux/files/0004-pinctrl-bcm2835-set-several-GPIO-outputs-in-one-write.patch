@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000004 Mon Sep 17 00:00:00 2001
+From: Sound Tester <soundtester@invalid>
+Date: Mon, 30 Nov 2026 00:00:00 +0000
+Subject: [PATCH] pinctrl: bcm2835: set several GPIO outputs in one write
+
+The chip has no .set_multiple, so gpiod_set_array_value() sets an array's
+lines one by one, and a consumer that reads them as one code sees every
+code in between. The Audio Injector Octo selects its FPGA's clock rate
+with four such lines. Going from stopped (0000) to 96 kHz (1110) passes
+through the codes for 22.05 kHz and 88.2 kHz, and the FPGA then sometimes
+comes up with the left and right channels of each capture pair swapped.
+
+GPSETn and GPCLRn set and clear any of a bank's outputs in one write, so
+implement .set_multiple with one clear and one set per bank.
+
+Upstream-Status: Pending
+
+---
+--- a/drivers/pinctrl/bcm/pinctrl-bcm2835.c
++++ b/drivers/pinctrl/bcm/pinctrl-bcm2835.c
+@@ -344,6 +344,34 @@
+ 	bcm2835_gpio_set_bit(pc, value ? GPSET0 : GPCLR0, offset);
+ }
+ 
++/*
++ * Set several outputs together: one write to GPCLRn and one to GPSETn per
++ * bank, so that lines a consumer reads as one code (a rate select, say)
++ * change at the same instant instead of passing through other codes.
++ */
++static void bcm2835_gpio_set_multiple(struct gpio_chip *chip,
++				      unsigned long *mask, unsigned long *bits)
++{
++	struct bcm2835_pinctrl *pc = gpiochip_get_data(chip);
++	u32 set[GPIO_REG_OFFSET(BCM2711_NUM_GPIOS - 1) + 1] = { 0 };
++	u32 clr[ARRAY_SIZE(set)] = { 0 };
++	unsigned int i;
++
++	for_each_set_bit(i, mask, chip->ngpio) {
++		if (test_bit(i, bits))
++			set[GPIO_REG_OFFSET(i)] |= BIT(GPIO_REG_SHIFT(i));
++		else
++			clr[GPIO_REG_OFFSET(i)] |= BIT(GPIO_REG_SHIFT(i));
++	}
++
++	for (i = 0; i < ARRAY_SIZE(set); i++) {
++		if (clr[i])
++			bcm2835_gpio_wr(pc, GPCLR0 + i * 4, clr[i]);
++		if (set[i])
++			bcm2835_gpio_wr(pc, GPSET0 + i * 4, set[i]);
++	}
++}
++
+ static int bcm2835_gpio_direction_output(struct gpio_chip *chip,
+ 		unsigned offset, int value)
+ {
+@@ -377,6 +405,7 @@
+ 	.get_direction = bcm2835_gpio_get_direction,
+ 	.get = bcm2835_gpio_get,
+ 	.set = bcm2835_gpio_set,
++	.set_multiple = bcm2835_gpio_set_multiple,
+ 	.set_config = gpiochip_generic_config,
+ 	.base = 0,
+ 	.ngpio = BCM2835_NUM_GPIOS,
+@@ -394,6 +423,7 @@
+ 	.get_direction = bcm2835_gpio_get_direction,
+ 	.get = bcm2835_gpio_get,
+ 	.set = bcm2835_gpio_set,
++	.set_multiple = bcm2835_gpio_set_multiple,
+ 	.set_config = gpiochip_generic_config,
+ 	.base = 0,
+ 	.ngpio = BCM2711_NUM_GPIOS,

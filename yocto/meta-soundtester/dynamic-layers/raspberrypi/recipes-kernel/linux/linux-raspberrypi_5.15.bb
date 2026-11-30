@@ -39,9 +39,12 @@ SRC_URI = " \
     file://0001-ASoC-audioinjector-octo-set-the-card-owner.patch \
     file://0002-ASoC-bcm2835-i2s-only-report-SYNC-error-when-clock-master.patch \
     file://0003-ASoC-cs42xx8-defer-probe-while-the-codec-is-held-in-reset.patch \
+    file://0004-pinctrl-bcm2835-set-several-GPIO-outputs-in-one-write.patch \
+    file://0005-ASoC-audioinjector-octo-start-the-clocks-after-both-directions-are-enabled.patch \
 "
 
-# Three kernel fixes: two keep false alarms out of the kernel log, one keeps the card.
+# Five kernel fixes: two keep false alarms out of the kernel log, one keeps the card, two keep
+# its channels where they belong.
 #
 # 0001: the Octo machine driver forgets .owner on its snd_soc_card, so every boot trips
 #       WARN_ON(!module) in snd_card_new() and taints the kernel with a backtrace through the
@@ -60,6 +63,20 @@ SRC_URI = " \
 #       probe that lands inside the pulse is NACKed and gives up for good: no sound card. Load order
 #       decides it; with the Bluetooth modules loading alongside it lost on every boot tried. The
 #       codec now defers instead, and is probed again once the pulse is over.
+#
+# 0004: pinctrl-bcm2835 has no .set_multiple, so a GPIO array is set one line at a time. The
+#       Octo's FPGA reads its four rate-select lines as one code, and on the way from stopped
+#       (0000) to 96 kHz (1110) it saw 22.05 kHz and 88.2 kHz first. Now one GPSET/GPCLR write.
+#
+# 0005: the TDM slot rotation. The FPGA clocks each 8-slot TDM frame as four I2S frames on the
+#       Pi's side, and the Pi's I2S block (clock slave) starts on whichever comes next after it
+#       is enabled. The machine driver started the clocks (or kept them running) before the I2S
+#       block was enabled, so every stream start put the inputs and the outputs on a random pair
+#       of slots, independently: two connected inputs could land in the two empty slots and read
+#       silence, and the OUT->IN latency jumped. Now the clocks are stopped when a stream starts
+#       and started again by a second codec DAI on the link, which the core triggers after the
+#       CPU DAI, once both linked directions are enabled: both begin on slot 0, every time.
+#       Keep the overlay's non-stop-clocks: the I2S FIFO clear in prepare needs the bit clock.
 
 require recipes-kernel/linux/linux-raspberrypi.inc
 
