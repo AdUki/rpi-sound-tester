@@ -1084,6 +1084,9 @@ function buildOutputCards(el, outs, p, label, path) {
       <label><input type="checkbox" class="secbox" id="${p}mute${o.ch}"> Mute</label>
     </div>`).join('');
 
+  // A change shows before the daemon has it. When the request fails (a flaky link), put the card
+  // back to what the daemon holds now, not 5 s later, or it goes on showing a routing that never was.
+  const failed = err => { toast(err.message); pollState(); };
   outs.forEach(o => {
     const c = o.ch;
     $(p + 'src' + c).value = sourceValue(o.source);
@@ -1095,25 +1098,25 @@ function buildOutputCards(el, outs, p, label, path) {
       const v = e.target.value;
       if (v.startsWith('ping:')) {
         // A ping sound: set the shared variant and route this output to the ping generator.
-        setPingVariant(v.slice(5)).catch(err => toast(err.message));
-        put(`${path}/${c}`, {source: {type: 'gen', index: 'ping'}}).catch(err => toast(err.message));
+        setPingVariant(v.slice(5)).catch(failed);
+        put(`${path}/${c}`, {source: {type: 'gen', index: 'ping'}}).catch(failed);
         return;
       }
       let source;
       if (v === 'silence') source = {type: 'silence'};
       else if (v.startsWith('in')) source = {type: 'input', index: parseInt(v.slice(2), 10)};
       else source = {type: 'gen', index: v.slice(3)};
-      put(`${path}/${c}`, {source}).catch(err => toast(err.message));
+      put(`${path}/${c}`, {source}).catch(failed);
     };
     $(p + 'gain' + c).oninput = e => {
       $(p + 'gainv' + c).textContent = parseFloat(e.target.value).toFixed(1);
-      put(`${path}/${c}`, {gain_db: parseFloat(e.target.value)}).catch(err => toast(err.message));
+      put(`${path}/${c}`, {gain_db: parseFloat(e.target.value)}).catch(failed);
     };
     $(p + 'mute' + c).onchange = e => {
       syncAllBox(el);
-      put(`${path}/${c}`, {mute: e.target.checked}).catch(err => toast(err.message));
+      put(`${path}/${c}`, {mute: e.target.checked}).catch(failed);
     };
-    $(p + 'id' + c).onclick = () => post(`${path}/${c}/identify`).catch(err => toast(err.message));
+    $(p + 'id' + c).onclick = () => post(`${path}/${c}/identify`).catch(failed);
   });
   wireAllBox(el);
 }
@@ -3921,10 +3924,31 @@ function pollState() {
     applyStructure(s2);
     buildSystem();
     syncInputLevels(s2.inputs);
+    syncOutputCards(s2);
   }).catch(() => {}).finally(() => { statePending = false; });
   // Only while the panel is on screen — the same discipline refreshPings() uses, so a background
   // tab costs the daemon nothing.
   if (tabActive('net')) refreshNet();
+}
+
+// The engine's outputs follow the daemon like a sink's do (syncSinkCards): another browser, curl or
+// a change this page sent that never arrived all leave a card showing a routing that is not
+// playing. A control the operator is holding is left alone.
+function syncOutputCards(s2) {
+  if (!Array.isArray(s2.outputs)) return;
+  if (s2.generators) state.generators = s2.generators;   // a ping source's value names the variant
+  state.outputs = s2.outputs;
+  const idle = x => x && document.activeElement !== x;
+  s2.outputs.forEach(o => {
+    const src = $('src' + o.ch), gain = $('gain' + o.ch), mute = $('mute' + o.ch);
+    if (idle(src)) setAttr(src, 'value', sourceValue(o.source));
+    if (idle(gain) && parseFloat(gain.value) !== o.gain_db) {
+      gain.value = o.gain_db;
+      setText($('gainv' + o.ch), o.gain_db.toFixed(1));
+    }
+    if (idle(mute)) setAttr(mute, 'checked', !!o.mute);
+  });
+  syncAllBox($('outputs'));
 }
 
 // Gain and mute are not ours alone: alsamixer on a sending machine drives the same two values
