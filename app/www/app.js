@@ -713,6 +713,20 @@ function syncDelaySelects() {
     xb.value = String(b);
   }
   updateMeasureEnabled();
+  syncPlaySelect();
+}
+
+// The Listen picker: the Delay pair as L | R, then each enabled input on its own. Keeps the pick
+// (remembered across reloads) while it is still offered.
+function syncPlaySelect() {
+  const sel = $('playsrc');
+  if (!sel) return;
+  const shown = shownInputs();
+  const prev = sel.value || lsGet('play_src') || 'pair';
+  setOptions(sel, (shown.length > 1 ? '<option value="pair">Delay pair, L | R</option>' : '') +
+    shown.map(i => `<option value="${i}">${inputLabel(i)}</option>`).join(''));
+  if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  updatePlayButton();
 }
 
 // Measure only works on a frozen snapshot with at least one input in view, so the button is disabled
@@ -2280,6 +2294,7 @@ function enterFrozen(cs) {
   setCapState('frozen', frozenDetail(cs));
   scopeMsg('');
   updateMeasureEnabled();
+  updatePlayButton();
   fetchWindows();
   invalidateSpectrograms();
   scheduleMeasurePings();   // a fresh snapshot: measure the pings on it if the markers are shown
@@ -2298,6 +2313,7 @@ function enterLive() {
   setCapState('live', '');
   scopeMsg('');
   updateMeasureEnabled();
+  stopPlay();   // Listen plays the snapshot; its button is disabled live, so it could not be stopped
   scopeDirty = true;
 }
 
@@ -2324,6 +2340,154 @@ function fetchWindows() {
       rs.filter(Boolean).forEach(([ch, w]) => { winCache[ch] = w; });
       scopeDirty = true;
     });
+}
+
+// ----------------------------------------------------- listen to the capture
+//
+// Plays a span of the ring in this browser at full resolution: GET /api/capture/wav (f32, the ring
+// values bit-exact) → AudioBuffer at the engine rate (the browser resamples to its output). The
+// span is cursors A..B when both are set, else the view, clamped to the snapshot: Listen works only
+// after Analyze (disabled live, and leaving Analyze stops it). A green playhead walks the scope
+// while it plays.
+const PLAY_MAX_S = 60;   // ≈ 46 MB of f32 for a stereo pair at 96 kHz
+let playCtx = null;      // made on the first Play: an AudioContext needs a user gesture
+let playNode = null;     // the AudioBufferSourceNode playing, null when stopped
+let playLoading = false;
+let playHead = null;     // {start, len, rate, t0}: where the playhead is drawn from
+let playSeq = 0;         // bumps on Stop, so a download still in flight is dropped
+const PLAYING = 'Playing';
+
+function updatePlayButton() {
+  const b = $('playcap');
+  if (!b) return;
+  const busy = !!playNode || playLoading;
+  b.innerHTML = playLoading ? '&#8230; Stop' : busy ? '&#9632; Stop' : '&#9654; Play';
+  b.classList.toggle('playing', !!playNode);
+  const frozen = srvFrozen();
+  b.disabled = !busy && !(frozen && shownInputs().length);
+  $('playsrc').disabled = !frozen;
+  $('playloop').disabled = !frozen;
+  // A disabled control swallows its own tooltip, so the group says why.
+  $('playgrp').title = frozen ? '' : 'Press Analyze first — Listen plays the captured snapshot.';
+}
+
+function stopPlay() {
+  playSeq++;
+  playLoading = false;
+  if (playNode) {
+    const n = playNode;
+    playNode = null;
+    try { n.stop(); } catch (_) { /* never started */ }
+    n.disconnect();
+  }
+  playHead = null;
+  if ($('scopemsg').textContent.startsWith(PLAYING)) scopeMsg('');
+  updatePlayButton();
+  scopeDirty = true;
+}
+
+// The WAV capture/wav writes: RIFF/WAVE, a plain `fmt ` (tag 3, 32-bit float), a LIST/INFO chunk,
+// then `data`. Walk the chunks instead of assuming offsets.
+function parseWavF32(buf) {
+  const v = new DataView(buf);
+  const tag = o => String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
+  if (buf.byteLength < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') throw new Error('not a WAV file');
+  let fmt = null;
+  for (let off = 12; off + 8 <= buf.byteLength;) {
+    const id = tag(off), size = v.getUint32(off + 4, true), body = off + 8;
+    if (id === 'fmt ') {
+      fmt = {tag: v.getUint16(body, true), ch: v.getUint16(body + 2, true),
+             rate: v.getUint32(body + 4, true), bits: v.getUint16(body + 14, true)};
+    } else if (id === 'data') {
+      if (!fmt || fmt.tag !== 3 || fmt.bits !== 32) throw new Error('expected a 32-bit float WAV');
+      const end = Math.min(buf.byteLength, body + size);
+      const frames = Math.floor((end - body) / (4 * fmt.ch));
+      // slice() copies: a Float32Array view needs a 4-byte-aligned offset, which the chunk need not be.
+      return {rate: fmt.rate, ch: fmt.ch, frames,
+              data: new Float32Array(buf.slice(body, body + frames * 4 * fmt.ch))};
+    }
+    off = body + size + (size & 1);
+  }
+  throw new Error('WAV has no data chunk');
+}
+
+async function startPlay() {
+  const shown = shownInputs();
+  const pick = $('playsrc').value;
+  let chans;
+  if (pick === 'pair') {
+    const a = parseInt($('xa').value, 10) - 1, b = parseInt($('xb').value, 10) - 1;
+    chans = a === b ? [a] : [a, b];
+  } else {
+    chans = [parseInt(pick, 10)];
+  }
+  if (!srvFrozen()) return;   // disabled off a snapshot; guard defensively
+  if (!chans.length || chans.some(c => !shown.includes(c))) { scopeMsg('Pick an enabled input to play.'); return; }
+
+  let lo, hi;
+  if (cursorA !== null && cursorB !== null && cursorA !== cursorB) {
+    lo = Math.min(cursorA, cursorB);
+    hi = Math.max(cursorA, cursorB);
+  } else {
+    lo = view.start;
+    hi = view.start + view.len;
+  }
+
+  playCtx = playCtx || new (window.AudioContext || window.webkitAudioContext)();
+  playCtx.resume();   // inside the click, so autoplay rules let it run
+  const seq = ++playSeq;
+  playLoading = true;
+  updatePlayButton();
+  scopeMsg('');
+  try {
+    const cap = state.capture;
+    lo = Math.floor(Math.max(lo, cap.valid_start));
+    hi = Math.floor(Math.min(hi, cap.valid_start + cap.valid_len));
+    if (hi - lo < 64) throw new Error('Nothing captured in that span to play.');
+    let note = '';
+    if (hi - lo > PLAY_MAX_S * rate) {
+      hi = lo + PLAY_MAX_S * rate;
+      note = `Playing the first ${PLAY_MAX_S} s of the span.`;
+    }
+    const r = await fetch(`/api/capture/wav?ch=${chans.join(',')}&start=${lo}&len=${hi - lo}&format=f32`);
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      throw new Error(body.error || r.statusText);
+    }
+    const wav = parseWavF32(await r.arrayBuffer());
+    if (seq !== playSeq) return;   // Stop was pressed while it downloaded
+
+    const ab = playCtx.createBuffer(wav.ch, wav.frames, wav.rate);
+    for (let c = 0; c < wav.ch; c++) {
+      const out = ab.getChannelData(c);
+      for (let i = 0, j = c; i < wav.frames; i++, j += wav.ch) out[i] = wav.data[j];
+    }
+    const src = playCtx.createBufferSource();
+    src.buffer = ab;
+    src.loop = $('playloop').checked;
+    src.connect(playCtx.destination);
+    src.onended = () => { if (playNode === src) stopPlay(); };
+    src.start();
+    playLoading = false;
+    playNode = src;
+    playHead = {start: lo, len: wav.frames, rate: wav.rate, t0: playCtx.currentTime};
+    scopeMsg(note || `${PLAYING} ${(wav.frames / wav.rate).toFixed(3)} s from sample ${lo}.`);
+    updatePlayButton();
+    scopeDirty = true;
+  } catch (e) {
+    if (seq !== playSeq) return;
+    stopPlay();
+    scopeMsg(e.message);
+  }
+}
+
+// The sample the listener hears now, or null. Output latency is taken off so the line tracks the
+// speaker, not the mixer.
+function playheadSample() {
+  if (!playHead || !playCtx) return null;
+  const lat = (playCtx.outputLatency || 0) + (playCtx.baseLatency || 0);
+  const t = Math.max(0, playCtx.currentTime - playHead.t0 - lat);
+  return playHead.start + Math.floor(t * playHead.rate) % playHead.len;
 }
 
 // ----------------------------------------------------- per-ping delay (auto)
@@ -2751,6 +2915,7 @@ function scopeTick() {
         scopeDirty = true;
       }
     }
+    if (playHead) scopeDirty = true;   // the playhead moves every frame
     if (scopeDirty) { scopeDirty = false; drawScope(); }
   }
   requestAnimationFrame(scopeTick);
@@ -3023,6 +3188,7 @@ function drawScope() {
   };
   cursor(cursorA, '#4da3ff', 'A');
   cursor(cursorB, '#ef5b5b', 'B');
+  cursor(playheadSample(), WAVE_LIVE, '\u25B6');
 
   updateCursorReadout();
   updateZoomLabel();
@@ -3313,6 +3479,12 @@ function initScope() {
     }
     scopeDirty = true;
   };
+
+  const playSel = $('playsrc');
+  playSel.onchange = () => lsSet('play_src', playSel.value);
+  syncPlaySelect();
+  $('playcap').onclick = () => { if (playNode || playLoading) stopPlay(); else startPlay(); };
+  $('playloop').onchange = e => { if (playNode) playNode.loop = e.target.checked; };
 
   $('showruler').onchange = () => { scopeDirty = true; };
   $('showpings').onchange = () => { scopeDirty = true; scheduleMeasurePings(); };
