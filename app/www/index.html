@@ -117,9 +117,15 @@
     </span>
   </div>
 
-  <h2>Inputs <label class="allbox" title="Enable or disable every input in this section"><input
-    type="checkbox" id="inputsall"> all</label></h2>
-  <div id="inputs" class="grid"></div>
+  <div id="localsec">
+    <h2>Inputs <label class="allbox" title="Enable or disable every input in this section"><input
+      type="checkbox" id="inputsall"> all</label></h2>
+    <div id="inputs" class="grid"></div>
+  </div>
+
+  <!-- A section per capture device (a USB interface), named after it, like the sinks' sections on
+       the Outputs tab: built by app.js from state.sources. -->
+  <div id="devinputs"></div>
 
   <!-- Its own section rather than more cards in the grid above: these arrive over the network
        rather than from the card's ADCs, they come and go, and the thing an operator most needs

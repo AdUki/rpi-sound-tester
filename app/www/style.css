@@ -136,9 +136,9 @@ main { padding: 1rem; max-width: 1400px; margin: 0 auto; }
    where these three breakpoints come from; 260 px is the width at which a channel name and both
    Listen buttons still share one line. Six across would need 1620 px of content and main stops
    at 1368, so it is not reachable without widening main. */
-#inputs, #netinputs, #outputs, .sinkouts { --cols: 1; }
-@media (min-width: 564px)  { #inputs, #netinputs, #outputs, .sinkouts { --cols: 2; } }
-@media (min-width: 836px)  { #inputs, #netinputs                                    { --cols: 3; } }
+#inputs, #netinputs, .devins, #outputs, .sinkouts { --cols: 1; }
+@media (min-width: 564px)  { #inputs, #netinputs, .devins, #outputs, .sinkouts { --cols: 2; } }
+@media (min-width: 836px)  { #inputs, #netinputs, .devins                       { --cols: 3; } }
 @media (min-width: 1108px) { #outputs                                               { --cols: 4; } }
 /* Every sink's cards (built per sink by app.js, id <key>outs), sized like the four output cards
    above so L and R line up under OUT 1-2. */

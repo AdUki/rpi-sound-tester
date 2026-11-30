@@ -835,13 +835,22 @@ function buildInputs() {
 
   // Rendered for every ring channel, then shown or hidden by applyNetAvailability(); an unused
   // network channel is present in the DOM but out of sight. Network channels render into their
-  // own grid so they read as a separate class of input rather than as IN 7 and IN 8.
+  // own grid so they read as a separate class of input rather than as IN 7 and IN 8. A device's
+  // inputs get a section of their own, titled after the device, so a card in it needs only its
+  // channel ("L", "R", "3"); the full label stays the hover text.
+  const srcs = (state.sources || []).filter(s => s.channels > 0);
+  const srcOf = ch => srcs.find(s => ch >= s.first && ch < s.first + s.channels);
+  const cardName = ch => {
+    const s = srcOf(ch), pre = s ? esc(s.label) + ' ' : '';
+    const full = inputLabel(ch);
+    return pre && full.startsWith(pre) ? full.slice(pre.length) : full;
+  };
   const card = i => `
     <div class="card" id="card${i.ch}"${inputAvailable(i.ch) ? '' : ' hidden'}>
       <div class="chan-head">
         <label class="en" title="Enable / disable this input"><input type="checkbox" class="secbox"
           id="en${i.ch}" ${inputEnabled[i.ch] ? 'checked' : ''}></label>
-        <span class="chan-name">${inputLabel(i.ch)}${i.name && !i.net ? ' — ' + esc(i.name) : ''}</span>
+        <span class="chan-name">${cardName(i.ch)}${i.name && !i.net ? ' — ' + esc(i.name) : ''}</span>
         <span class="listen-grp">
           ${canForget && isNetInput(i.ch) ? `<button id="netrm${i.ch}" class="lbtn netrm"
             title="Nothing is sending on this channel: take it off the console"
@@ -868,7 +877,18 @@ function buildInputs() {
       <canvas class="mini" id="spec${i.ch}"></canvas>
     </div>`;
 
-  $('inputs').innerHTML = state.inputs.filter(i => !isNetInput(i.ch)).map(card).join('');
+  $('inputs').innerHTML = state.inputs.filter(i => !isNetInput(i.ch) && !srcOf(i.ch)).map(card).join('');
+  // No engine card (a VIM3L), or every column a device's: no empty "Inputs" heading.
+  $('localsec').hidden = !$('inputs').children.length;
+  $('devinputs').innerHTML = srcs.map(s => `
+    <div id="devsec${s.first}">
+      <h2 title="${esc(s.id)}">${esc(s.label)} inputs
+        <label class="allbox" title="Enable or disable every input of this device"><input
+          type="checkbox" id="devin${s.first}all"> all</label></h2>
+      <div id="devin${s.first}" class="grid devins">
+        ${state.inputs.filter(i => srcOf(i.ch) === s).map(card).join('')}
+      </div>
+    </div>`).join('');
   $('netinputs').innerHTML = state.inputs.filter(i => isNetInput(i.ch)).map(card).join('');
   syncNetSection();
   syncNetRemove();
@@ -885,7 +905,8 @@ function buildInputs() {
     // #inputs stopped meaning channel c the moment they moved out of it.
     const card_el = $('card' + c);
     const nm = card_el && card_el.querySelector('.chan-name');
-    if (nm) nm.title = nm.textContent;   // the name ellipsises, so keep it readable on hover
+    // The name ellipsises, so keep it readable on hover; a device's card says which device too.
+    if (nm) nm.title = srcOf(c) && i.label ? i.label : nm.textContent;
     if (hasMute && $('imute' + c)) {
       $('imute' + c).checked = !!i.mute;
       $('imute' + c).onchange = e =>
@@ -903,6 +924,7 @@ function buildInputs() {
   });
   wireAllBox($('inputs'));
   wireAllBox($('netinputs'));
+  srcs.forEach(s => wireAllBox($('devin' + s.first)));
 }
 
 // `mixer off` on the sender: the device plays that stream exactly as it arrived, so the gain and
