@@ -477,6 +477,7 @@ bool SinkOutput::stream() {
     }
     const uint64_t now_ns = clock_.now_ns();
     const uint64_t est = ctl_.anchor.estimate(now_ns, rate_);
+    if (est == 0) continue;  // no anchor: a reading against 0 would be the whole counter off
     const double ring_part =
         static_cast<double>(static_cast<int64_t>(est) - static_cast<int64_t>(r_n_));
     const double alsa_part = static_cast<double>(delay) * rate_ / dev_rate_.load();

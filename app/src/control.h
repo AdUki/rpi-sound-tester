@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "constants.h"
@@ -160,11 +161,18 @@ class TimeAnchor {
     seq_.store(s + 2, std::memory_order_release);  // even again: consistent
   }
 
-  // False when nothing has been published yet, or when the writer kept winning the race.
+  // False only when nothing has been published yet. A writer caught mid-publish is waited out: an
+  // interrupt can hold the audio thread between its two seq stores for longer than a few quick
+  // retries take, and a reader that gave up there read "no anchor" from a running engine (a sink
+  // took that 0 as its position and re-anchored, tens of seconds off).
   bool read(uint64_t* n, uint64_t* t_ns) const {
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    for (unsigned attempt = 0;; ++attempt) {
       const uint32_t s1 = seq_.load(std::memory_order_acquire);
-      if (s1 == 0 || (s1 & 1u) != 0) continue;
+      if (s1 == 0) return false;
+      if ((s1 & 1u) != 0) {
+        if (attempt >= 16) std::this_thread::yield();
+        continue;
+      }
       const uint64_t rn = n_.load(std::memory_order_relaxed);
       const uint64_t rt = t_ns_.load(std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_acquire);
@@ -174,7 +182,6 @@ class TimeAnchor {
         return true;
       }
     }
-    return false;
   }
 
   // The sample index the card is expected to be at right now, extrapolated from the last block
