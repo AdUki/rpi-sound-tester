@@ -9,6 +9,6 @@
   "bluetooth": true,
   "devices": {
     "b1,0": { "label": "HDMI" },
-    "Headphones,0": { "label": "Line out", "channels": 2 }
+    "Headphones,0": { "label": "Line out", "channels": 2, "output_delay_ms": 27.8 }
   }
 }
