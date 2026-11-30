@@ -1512,11 +1512,30 @@ function bindGenerators() {
   // The 1 s ping poll is started (and stopped) with the live feed, not here.
 }
 
+// Every ping the page has seen, chronological. /api/pings/recent holds only the last 64 (32 s at the
+// 0.5 s minimum interval), so taking each poll as the whole list made a snapshot frozen for a while
+// lose its oldest markers: still painted, until the next redraw (a wave/spec toggle, a pan) dropped
+// them. Polls are merged in instead, and only pings older than the ring and the snapshot are let go.
+const PING_KEEP_S = 100;   // past any ring (87 s at most)
 let pings = [];
+function mergePings(list) {
+  if (!list.length) return false;
+  // The sample counter went backwards: the daemon restarted and the old pings name another timeline.
+  if (pings.length && list[list.length - 1].sample < pings[pings.length - 1].sample) pings = [];
+  const newest = pings.length ? pings[pings.length - 1].sample : -1;
+  const had = pings.length;
+  for (const p of list) if (p.sample > newest) pings.push(p);
+  let keepFrom = pings[pings.length - 1].sample - PING_KEEP_S * rate;
+  if (srvFrozen()) keepFrom = Math.min(keepFrom, state.capture.valid_start);
+  const drop = pings.findIndex(p => p.sample >= keepFrom);
+  if (drop > 0) pings.splice(0, drop);
+  return pings.length !== had || drop > 0;
+}
+
 function refreshPings() {
   if (!tabActive('config') && !tabActive('scope')) return;
   api('/pings/recent').then(list => {
-    pings = list;
+    if (mergePings(list)) scopeDirty = true;
     const el = $('pinglog');
     if (!el) return;
     el.innerHTML = list.slice(-8).reverse()
