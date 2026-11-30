@@ -42,6 +42,8 @@ bool load_board(const std::string& path, Board* out, std::string* err) {
         h.label = d.value("label", h.label);
         h.hdmi = d.value("hdmi", h.hdmi);
         h.hidden = d.value("hidden", h.hidden);
+        h.output_delay_ms = d.value("output_delay_ms", h.output_delay_ms);
+        h.input_delay_ms = d.value("input_delay_ms", h.input_delay_ms);
         b.devices[id] = h;
       }
     }

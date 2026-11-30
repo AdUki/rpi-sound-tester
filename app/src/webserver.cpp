@@ -275,6 +275,9 @@ json sink_json(Devices& devices, const Devices::Sink& k) {
   json j = sink_status_json(k, h);
   const SinkLayoutInfo& lay = sink_layout_info(h.layout);
   const SinkControl& sc = devices.output(k.slot).control();
+  const Devices::SyncDelay sd = devices.sink_sync_delay(k.device.id);
+  j["sync_delay_ms"] = sd.ms;
+  j["builtin_delay_ms"] = sd.builtin;
   j["outputs"] = json::array();
   for (unsigned c = 0; c < lay.speakers; ++c) {
     json o = output_json(sc.outputs[c], c, devices.channel_name(k.slot, c));
@@ -395,7 +398,22 @@ json source_json(const Devices::Source& s) {
           {"xruns", h.xruns},
           {"resyncs", h.resyncs},
           {"late", h.late},
-          {"error", h.error}};
+          {"error", h.error},
+          {"sync_delay_ms", s.sync.ms},
+          {"builtin_delay_ms", s.sync.builtin}};
+}
+
+// A sync delay as a PUT body gives it: a number of ms within kSyncDelayMaxMs either way.
+bool sync_delay_from(const json& j, float* out, std::string* err) {
+  const json& v = j.at("sync_delay_ms");
+  if (!v.is_number() || !std::isfinite(v.get<double>()) ||
+      std::fabs(v.get<double>()) > kSyncDelayMaxMs) {
+    *err = "sync_delay_ms must be a number of ms, -" + std::to_string(int(kSyncDelayMaxMs)) +
+           ".." + std::to_string(int(kSyncDelayMaxMs));
+    return false;
+  }
+  *out = v.get<float>();
+  return true;
 }
 
 // What the console calls ring column `c`: IN n for the engine card's, NET n for the network's, and
@@ -1122,6 +1140,11 @@ void WebServer::install_routes() {
                                         " needs a sample_rate of 48000 or less: HDMI carries "
                                         "more than two channels only up to 48 kHz");
       }
+      float sync_ms = 0.0f;
+      std::string sync_err;
+      if (j.contains("sync_delay_ms") && !sync_delay_from(j, &sync_ms, &sync_err))
+        return send_error(res, 400, sync_err);
+      if (j.contains("sync_delay_ms")) d_.devices.set_sink_sync_delay(dev.id, sync_ms);
 
       // Stored before any restart, so one reopen picks up everything in this request.
       sc.layout.store(static_cast<uint8_t>(layout));
@@ -1185,6 +1208,21 @@ void WebServer::install_routes() {
     for (const Devices::Source& s : d_.devices.sources()) a.push_back(source_json(s));
     send_json(res, a);
   });
+
+  // Body: {"sync_delay_ms": 12.5} — the capture device's calibration (see Devices::SyncDelay).
+  svr.Put("/api/sources/:id", json_route([this](const json& j, const httplib::Request& req,
+                                                httplib::Response& res) {
+    const std::string id = req.path_params.at("id");
+    if (!j.contains("sync_delay_ms")) return send_error(res, 400, "body needs sync_delay_ms");
+    float ms = 0.0f;
+    std::string err;
+    if (!sync_delay_from(j, &ms, &err)) return send_error(res, 400, err);
+    if (!d_.devices.set_input_sync_delay(id, ms))
+      return send_error(res, 404, "no capture device " + id + " (GET /api/sources)");
+    for (const Devices::Source& s : d_.devices.sources())
+      if (s.id == id) return send_json(res, source_json(s));
+    send_json(res, json{{"id", id}, {"sync_delay_ms", ms}});
+  }));
 
   // ---- Bluetooth: the adapter, pairing, and the input ----------------------------------------
   //
@@ -2995,6 +3033,7 @@ void WebServer::install_routes() {
     }
     Config cfg = Config::from_control(d_.ctl, base);
     cfg.sinks = d_.devices.sink_configs();
+    cfg.input_sync_ms = d_.devices.input_sync_configs();
     std::string err;
     if (!d_.store.save(cfg, &err)) return send_error(res, 500, err);
     {

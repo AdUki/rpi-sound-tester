@@ -113,8 +113,12 @@ a permutation of 0–7, else 400. 404 without an engine card.
 ## Sinks
 
 Every playback device but the engine card (HDMI, the Pi's jack, USB), from an ALSA scan at startup
-and every 2 s. A sink plays the same sources at the same sample index as the engine outputs (pings on
-it are logged and measured alike), on its own clock through an ASRC that holds the latency constant.
+and every 2 s. A sink plays the generators in step with the engine card: it holds more latency than
+the Octo (HDMI and the Pi's jack ~112 ms against ~32), so it is fed them that much early (up to 1 s),
+and a ping comes out of every output at once. Inputs routed to a sink cannot be sent early: they
+play its latency late. It runs on its own clock through an ASRC that holds the latency constant.
+Latency the device adds that its driver does not report is its **sync delay** (`sync_delay_ms`,
+below); board.json may ship one for a built-in device (`builtin_delay_ms`), and the two add.
 
 Id = `<card id>,<device>` (`b1,0`, `Headphones,0`, `G12BKHADASVIM3L,0`, `Device,0` for USB class
 devices), stable across reboots, probe order and USB ports, as are its saved routing and place in
@@ -142,8 +146,11 @@ is set with `PUT /api/bluetooth/output`.
   PCM takes. `period_frames`, `buffer_frames` — in device frames.
 
 ### `PUT /api/sinks/{id}`
-`{"enabled": true, "sample_rate": 48000, "layout": "5.1"}` → the sink as `GET` gives it. Sinks start
-off; a save keeps them on. A rate or layout change restarts that sink only.
+`{"enabled": true, "sample_rate": 48000, "layout": "5.1", "sync_delay_ms": 4.5}` → the sink as `GET`
+gives it. Sinks start off; a save keeps them on. A rate or layout change restarts that sink only.
+- `sync_delay_ms` — −1000…1000: latency the device adds beyond what it reports (positive = it plays
+  later), on top of `builtin_delay_ms`; the sink is fed that much earlier. Calibrate with a ping
+  looped through it: a loopback reads 0 from its marker once it is right. Kept by a save.
 - `layout` — one of `layouts`. **HDMI** (driver says HDMI, or board.json `hdmi`): `mono` | `stereo`
   | `5.1` | `7.1` in CEA-861 order (FL FR LFE FC …) — the only counts that map to one layout (4 could
   be quad or 3.1). Mono goes out on L and R (`device_channels` 2). 5.1/7.1 need `sample_rate` ≤ 48000
@@ -172,9 +179,16 @@ accounts for it, but a device input routed to an output is heard that much later
 [{"id": "Device,0", "label": "USB Advanced Audio Device", "first": 8, "channels": 2,
   "present": true, "open": true, "capturing": true, "device": "hw:CARD=Device,DEV=0",
   "device_rate": 48000, "format": "S16_LE", "trim_ppm": 13.0,
-  "xruns": 0, "resyncs": 0, "late": 0, "error": ""}]
+  "xruns": 0, "resyncs": 0, "late": 0, "error": "", "sync_delay_ms": 0.0, "builtin_delay_ms": 0.0}]
 ```
 `first` — first input index. `late` — blocks that arrived after the ring read past them (lost).
+`sync_delay_ms` (the operator's) + `builtin_delay_ms` (board.json's): latency the device's capture
+adds beyond what it reports; its audio is placed that much earlier.
+
+### `PUT /api/sources/{id}`
+`{"sync_delay_ms": 3.0}` (−1000…1000) → the source as `GET /api/sources` lists it; 404 for no such
+capture device. Calibrate with a ping played into it: its arrival then reads as the Octo's would.
+Kept by a save.
 
 ### `GET /api/devices`
 Every ALSA PCM (`aplay -l`, `arecord -l`) and what the daemon does with it:
@@ -306,7 +320,11 @@ leakage in THD+N).
 output at the same moment; rendered only while routed.
 
 ### `GET /api/pings/recent`
-`[{"sample": 1466240, "variant": "tick"}]` — emission samples of the last 64 pings.
+`[{"sample": 1466240, "variant": "tick"}]` — the last 64 pings, each at the ring sample where it
+arrives over a cable from any output: where an OUT looped into an IN shows it (the Octo's playback
+queue and converters after it was rendered, 3 periods + 18 frames), plus the capture delay. Every
+sink plays it then too (see Sinks), so a loopback reads 0 from its marker and anything later is the
+device or the room.
 
 ## Capture, scope and delay
 

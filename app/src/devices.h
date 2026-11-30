@@ -74,9 +74,24 @@ class Devices {
   // The bound slot of the sink with device id `id`, or -1.
   int slot_of(const std::string& id) const;
 
-  // Takes the saved settings of every sink, binds every device present now, and keeps looking for
-  // devices that come and go until stop().
-  void start(const std::map<std::string, SinkConfig>& saved);
+  struct SyncDelay {
+    float ms = 0.0f;       // the operator's
+    float builtin = 0.0f;  // board.json's
+  };
+  // Takes the saved settings of every sink and the saved sync delay of every capture device, binds
+  // every device present now, and keeps looking for devices that come and go until stop().
+  void start(const std::map<std::string, SinkConfig>& saved,
+             const std::map<std::string, float>& input_sync_ms = {});
+
+  // A device's sync delay: latency it adds that its driver does not report, in ms. The operator's
+  // part, which adds to board.json's (builtin), and is kept for a save. A sink is fed that much
+  // earlier, a capture device's audio placed that much earlier. False for no such device.
+  bool set_sink_sync_delay(const std::string& id, float ms);
+  bool set_input_sync_delay(const std::string& id, float ms);
+  SyncDelay sink_sync_delay(const std::string& id) const;
+  SyncDelay input_sync_delay(const std::string& id) const;
+  // For a save: every capture device's operator sync delay ever set.
+  std::map<std::string, float> input_sync_configs() const;
   void stop();
 
   struct Sink {
@@ -98,6 +113,7 @@ class Devices {
     unsigned channels = 0;
     bool present = false;
     DeviceInputStatus status;
+    SyncDelay sync;
   };
   // The bound device inputs, in column order.
   std::vector<Source> sources() const;
@@ -149,7 +165,10 @@ class Devices {
   std::vector<Input> inputs_;
   std::array<bool, kMaxInputs> column_used_{};
   std::map<std::string, SinkConfig> saved_;
+  std::map<std::string, float> input_sync_;
   std::vector<DeviceStatus> devices_;
+  // board.json's calibration plus the operator's, as engine frames. m_ held.
+  int32_t sync_frames_locked(float builtin_ms, float ms) const;
 
   std::thread thread_;
   bool running_ = false;  // under wake_m_

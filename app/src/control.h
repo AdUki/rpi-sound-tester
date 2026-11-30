@@ -242,6 +242,9 @@ struct SinkControl {
   // n + this. 0 while the device is not open. Written by the sink's thread, read by the audio
   // thread to log a ping played only here where it will arrive, not where it was rendered.
   std::atomic<uint32_t> latency_frames{0};
+  // What the device adds beyond that, unreported (board.json's calibration plus the operator's),
+  // in engine frames; negative for one that reports more than it holds. Written by Devices.
+  std::atomic<int32_t> sync_delay_frames{0};
 };
 
 // The layout in force on a sink, whatever was stored: the audio thread and the sink's thread both

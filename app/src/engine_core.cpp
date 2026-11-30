@@ -275,7 +275,9 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     if (!sinks[s].ring || sinks[s].speakers == 0) continue;
     const uint32_t l = ctl_.sinks[s].latency_frames.load(std::memory_order_relaxed);
     if (l == 0) continue;
-    sink_ahead[s] = std::clamp<int64_t>(static_cast<int64_t>(l) - output_latency_,
+    const int64_t held = static_cast<int64_t>(l) +
+                         ctl_.sinks[s].sync_delay_frames.load(std::memory_order_relaxed);
+    sink_ahead[s] = std::clamp<int64_t>(held - output_latency_,
                                         -static_cast<int64_t>(output_latency_), gen_ahead_max_);
     ahead = std::max<unsigned>(ahead, static_cast<unsigned>(std::max<int64_t>(0, sink_ahead[s])));
   }

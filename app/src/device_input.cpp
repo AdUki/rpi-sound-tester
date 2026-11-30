@@ -191,6 +191,7 @@ void DeviceInput::close_pcm() {
 bool DeviceInput::stream() {
   const uint64_t max_lead = static_cast<uint64_t>(rate_ * kNetTimelineMs / 2000.0);
   bool anchored = false;
+  int32_t placed_sync = sync_delay_.load(std::memory_order_relaxed);
   uint64_t out_next = 0;     // where the frame after the last one converted goes, on the axis
   uint64_t last_ns = 0;
   uint64_t settled_ns = 0;   // readings before this are not trusted
@@ -241,7 +242,14 @@ bool DeviceInput::stream() {
       continue;
     }
     const double scale = rate_ / static_cast<double>(dev_rate_);
-    const double place = static_cast<double>(engine_now) - static_cast<double>(queued) * scale;
+    // A new calibration is a jump, not a drift for the trim to chase: place afresh.
+    const int32_t sync = sync_delay_.load(std::memory_order_relaxed);
+    if (sync != placed_sync) {
+      placed_sync = sync;
+      anchored = false;
+    }
+    const double place = static_cast<double>(engine_now) - static_cast<double>(queued) * scale -
+                         static_cast<double>(sync);
 
     double trim = 1.0;
     if (anchored) {

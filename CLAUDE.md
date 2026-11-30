@@ -53,7 +53,9 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
     was captured at (engine position minus driver-held frames) in per-channel `NetTimeline`s,
     ASRC-trimmed; audio thread reads a capture delay behind, ≥ 150 ms while any is bound.
   - **SinkOutput** (`sink_out.cpp`, per bound slot): reads a handoff ring the engine writes at the
-    block's `n`, on the device clock with ASRC trim; never on the audio thread's path. HDMI: CEA-861
+    block's `n`, on the device clock with ASRC trim; never on the audio thread's path. Generators reach it
+    early by its latency beyond the Octo's (`EngineCore` renders them ahead into `gen_hist_`), so
+    every output plays a ping at once; its marker is where an OUT→IN loopback shows it. HDMI: CEA-861
     layouts (`sink_layout.h`); others: stereo and their own width.
 - **NetAudioServer** (`net_audio.cpp`): ALSA-plugin inputs. Packets carry their absolute play
   index; `NetTimeline` places them (it *is* the jitter buffer). Ring slots
@@ -135,7 +137,8 @@ PipeWire's config.**
 `yocto/conf/boards/<board>.conf` (bitbake settings). Profile → `app/config/boards/<profile>.json`
 → `/etc/soundtester/board.json`, the daemon's only per-board data: engine card (none on VIM3L),
 `capture_channels`, rate/period/periods (patched from `SOUNDTESTER_RATE/PERIOD`), `device_inputs`,
-`bluetooth`, optional labels, `hdmi`/`hidden` flags per device id. `make run` loads it (`--board`).
+`bluetooth`, optional labels, `hdmi`/`hidden` flags, `output_delay_ms`/
+`input_delay_ms` (built-in sync calibration) per device id. `make run` loads it (`--board`).
 - Builds in `yocto/build-<board>/`; Makefile writes `bblayers.conf` and `auto.conf` (MACHINE,
   `require` board conf by absolute path).
 - `meta-soundtester` depends only on core; BSP recipes in `dynamic-layers/<collection>/` (pinned

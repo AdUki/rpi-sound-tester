@@ -273,6 +273,8 @@ void test_sink_round_trip() {
   hdmi.outputs[1].source_index = "7";
   hdmi.outputs[1].mute = true;
   hdmi.names[1] = "tv right";
+  hdmi.sync_delay_ms = 12.5f;
+  a.input_sync_ms["Device,0"] = -3.25f;
   SinkConfig& usb = a.sinks["Device,0"];
   usb.outputs[0].source_type = "gen";
   usb.outputs[0].source_index = "music";
@@ -291,12 +293,16 @@ void test_sink_round_trip() {
   CHECK_EQ(h.outputs[1].source_index, std::string("7"));
   CHECK(h.outputs[1].mute);
   CHECK_EQ(h.names[1], std::string("tv right"));
+  CHECK_EQ(h.sync_delay_ms, 12.5f);
+  CHECK_EQ(b.input_sync_ms.size(), 1u);
+  CHECK_EQ(b.input_sync_ms["Device,0"], -3.25f);
   const SinkConfig& u = b.sinks["Device,0"];
   CHECK(!u.enabled);
   CHECK_EQ(u.sample_rate, 0u);          // the device's default
   CHECK_EQ(u.layout, std::string());    // likewise
   CHECK_EQ(u.outputs[0].source_index, std::string("music"));
   CHECK_EQ(u.outputs[0].gain_db, -3.0f);
+  CHECK_EQ(u.sync_delay_ms, 0.0f);  // none saved: uncalibrated
 
   // No sinks is none; the factory file ships none.
   Config c;

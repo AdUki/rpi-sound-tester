@@ -58,17 +58,21 @@ OutputConfig output_from_json(const json& o) {
 json sink_to_json(const SinkConfig& c) {
   json outs = json::array();
   for (const auto& o : c.outputs) outs.push_back(output_to_json(o));
-  return {{"enabled", c.enabled},
-          {"sample_rate", c.sample_rate},
-          {"layout", c.layout},
-          {"outputs", outs},
-          {"names", c.names}};
+  json j{{"enabled", c.enabled},
+         {"sample_rate", c.sample_rate},
+         {"layout", c.layout},
+         {"outputs", outs},
+         {"names", c.names}};
+  // Only once calibrated, so a file from before calibration existed is written back as it was.
+  if (c.sync_delay_ms != 0.0f) j["sync_delay_ms"] = c.sync_delay_ms;
+  return j;
 }
 
 void sink_from_json(const json& j, SinkConfig* c) {
   c->enabled = j.value("enabled", c->enabled);
   c->sample_rate = j.value("sample_rate", c->sample_rate);
   c->layout = j.value("layout", c->layout);
+  c->sync_delay_ms = j.value("sync_delay_ms", c->sync_delay_ms);
   if (j.contains("outputs")) {
     const auto& arr = j.at("outputs");
     for (size_t i = 0; i < arr.size() && i < c->outputs.size(); ++i)
@@ -154,6 +158,7 @@ std::string Config::to_json() const {
   j["columns"] = {{"local", cols.local}, {"net", cols.net}, {"device", cols.device}};
   j["sinks"] = json::object();
   for (const auto& [id, sc] : sinks) j["sinks"][id] = sink_to_json(sc);
+  if (!input_sync_ms.empty()) j["input_sync_ms"] = input_sync_ms;
   j["bluetooth"] = {{"enabled", bluetooth.enabled},
                     {"name", bluetooth.name},
                     {"pairable", bluetooth.pairable},
@@ -232,6 +237,8 @@ bool Config::from_json(const std::string& text, Config* out, std::string* err) {
     if (j.contains("sinks")) {
       for (const auto& [id, sj] : j.at("sinks").items()) sink_from_json(sj, &c.sinks[id]);
     }
+    if (j.contains("input_sync_ms"))
+      c.input_sync_ms = j.at("input_sync_ms").get<std::map<std::string, float>>();
     // Before sinks were found at runtime, the Pi's two had keys of their own and named their
     // device. Read into the sink of that device, unless the file also has it under "sinks".
     for (const char* key : {"hdmi", "lineout"}) {

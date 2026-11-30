@@ -241,6 +241,25 @@ void test_device_columns() {
   CHECK_EQ(l.gain_max_db(6), kNetGainMaxDb);
 }
 
+// A device's own calibration: what its playback and its capture add that the driver does not
+// report. Absent is 0 (uncalibrated), and the rest of the hint is unaffected.
+void test_device_calibration() {
+  Board b;
+  std::string err;
+  const std::string path = write_temp(R"({"devices": {
+    "b1,0": {"label": "HDMI", "output_delay_ms": 21.5},
+    "Device,0": {"input_delay_ms": -2.0, "output_delay_ms": 4},
+    "Headphones,0": {"label": "Line out"}}})");
+  CHECK(load_board(path, &b, &err));
+  std::remove(path.c_str());
+  const DeviceHint* hdmi = b.hint("b1,0");
+  CHECK(hdmi && hdmi->label == "HDMI" && hdmi->output_delay_ms == 21.5f && hdmi->input_delay_ms == 0.0f);
+  const DeviceHint* usb = b.hint("Device,0");
+  CHECK(usb && usb->input_delay_ms == -2.0f && usb->output_delay_ms == 4.0f);
+  const DeviceHint* jack = b.hint("Headphones,0");
+  CHECK(jack && jack->output_delay_ms == 0.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -253,5 +272,6 @@ int main() {
   test_formats();
   test_input_columns();
   test_device_columns();
+  test_device_calibration();
   return report("board");
 }

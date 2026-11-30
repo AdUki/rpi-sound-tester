@@ -57,6 +57,9 @@ class DeviceInput {
   void start();
   void stop();
   DeviceInputStatus status() const;
+  // Latency the device adds that snd_pcm_delay() does not report, in engine frames: its audio is
+  // placed that much earlier. Any thread; the capture thread re-anchors on a change.
+  void set_sync_delay(int32_t frames) { sync_delay_.store(frames, std::memory_order_relaxed); }
 
  private:
   void run();
@@ -75,6 +78,7 @@ class DeviceInput {
 
   std::thread thread_;
   std::atomic<bool> running_{false};
+  std::atomic<int32_t> sync_delay_{0};
   mutable std::mutex m_;  // guards error_
   std::string error_;
 

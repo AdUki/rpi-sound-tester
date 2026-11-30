@@ -512,7 +512,9 @@ void test_sinks_play_the_generators_in_step_with_the_card(unsigned rate) {
     r.ctl.sinks[s].outputs[kSpkR].source.store(gen_src(GenId::Ping));
   }
   r.ctl.sinks[0].enabled.store(true);
-  r.ctl.sinks[0].latency_frames.store(kOctoLatency + kHdmiAhead);
+  // What the driver reports, and what calibration says it holds besides.
+  r.ctl.sinks[0].latency_frames.store(kOctoLatency + kHdmiAhead - 700);
+  r.ctl.sinks[0].sync_delay_frames.store(700);
   r.ctl.sinks[1].enabled.store(true);
   r.ctl.sinks[1].latency_frames.store(kOctoLatency - kUsbBehind);
   r.ctl.sinks[2].latency_frames.store(kOctoLatency + 50000);  // switched off: plays nothing

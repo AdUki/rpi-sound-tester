@@ -416,5 +416,8 @@ inline constexpr unsigned kOctoConverterFrames = 18;
 // latency than the card (HDMI ~112 ms against the Octo's ~32): a sink further behind than this
 // is aligned only this far.
 inline constexpr double kGenAheadMaxS = 1.0;
+// A device's sync delay (board.json's plus the operator's, PUT /api/sinks/{id} or
+// /api/sources/{id}): latency it adds that its driver does not report, in ms, within this either way.
+inline constexpr float kSyncDelayMaxMs = 1000.0f;
 
 }  // namespace st

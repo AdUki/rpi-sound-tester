@@ -183,6 +183,7 @@ h2 .allbox { display: inline-flex; align-items: center; gap: 0.3rem; margin: 0 0
   font-size: 0.8rem; font-weight: normal; text-transform: none; letter-spacing: normal;
   color: var(--fg); cursor: pointer; vertical-align: middle; }
 h2 .allbox input { margin: 0; }
+h2 .syncbox input { width: 5em; }
 .card.disabled .meter,
 .card.disabled .readout,
 .card.disabled canvas.mini,

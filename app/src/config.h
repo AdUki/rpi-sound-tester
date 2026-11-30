@@ -38,6 +38,9 @@ struct SinkConfig {
   bool enabled = false;
   unsigned sample_rate = 0;
   std::string layout;
+  // The operator's calibration: latency the device adds that its driver does not report, on top
+  // of board.json's for it (DeviceHint::output_delay_ms). The sink is fed that much earlier.
+  float sync_delay_ms = 0.0f;
   std::array<OutputConfig, kMaxSinkWidth> outputs{};
   std::array<std::string, kMaxSinkWidth> names{};
 };
@@ -103,6 +106,10 @@ struct Config {
   // Every sink ever configured, by device id ("b1,0"), whether or not it is plugged in now: a USB
   // interface gets its routing back when it returns.
   std::map<std::string, SinkConfig> sinks;
+  // The operator's calibration of each capture device, by device id, in ms: latency it adds that
+  // its driver does not report, on top of board.json's (DeviceHint::input_delay_ms). Its audio is
+  // placed that much earlier on the capture axis.
+  std::map<std::string, float> input_sync_ms;
 
   BtConfig bluetooth;
 

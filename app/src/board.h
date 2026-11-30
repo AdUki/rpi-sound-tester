@@ -12,6 +12,11 @@ struct DeviceHint {
   bool hdmi = false;    // offer HDMI's speaker layouts: needed only where the driver's names do
                         // not say HDMI
   bool hidden = false;  // not offered at all: a PCM the board wires to nothing
+  // The device's own calibration, in ms: latency its playback (output) or capture (input) adds
+  // that its driver does not report, measured once for the board's built-in devices (the Pi's
+  // HDMI and line out). The operator's sync delay adds to it.
+  float output_delay_ms = 0.0f;
+  float input_delay_ms = 0.0f;
 };
 
 // The board, as /etc/soundtester/board.json describes it: the part of the setup that belongs to

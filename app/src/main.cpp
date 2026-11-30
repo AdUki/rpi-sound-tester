@@ -310,7 +310,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  devices.start(cfg.sinks);
+  devices.start(cfg.sinks, cfg.input_sync_ms);
 
   // What a speaker the output plays to is told it is playing, and what its buttons do: the same
   // switch, mutes and routing as the console's (bt_player.h). The sink is bound by the first scan,

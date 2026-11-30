@@ -901,7 +901,8 @@ function buildInputs() {
     <div id="devsec${s.first}">
       <h2 title="${esc(s.id)}">${esc(s.label)} inputs
         <label class="allbox" title="Enable or disable every input of this device"><input
-          type="checkbox" id="devin${s.first}all"> all</label></h2>
+          type="checkbox" id="devin${s.first}all"> all</label>
+        ${syncBox('devsync' + s.first, s)}</h2>
       <div id="devin${s.first}" class="grid devins">
         ${state.inputs.filter(i => srcOf(i.ch) === s).map(card).join('')}
       </div>
@@ -947,6 +948,10 @@ function buildInputs() {
   wireAllBox($('inputs'));
   wireAllBox($('netinputs'));
   srcs.forEach(s => wireAllBox($('devin' + s.first)));
+  srcs.forEach(s => wireSyncBox($('devsync' + s.first), '/sources/' + encodeURIComponent(s.id), r => {
+    const i = (state.sources || []).findIndex(x => x.id === r.id);
+    if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
+  }));
 }
 
 // `mixer off` on the sender: the device plays that stream exactly as it arrived, so the gain and
@@ -1140,6 +1145,29 @@ function applyStructure(s2) {
   }
 }
 
+// A device's sync delay box: latency it adds that its driver does not report, in ms, on top of
+// what the board ships for it. The daemon feeds a sink that much earlier and places a capture
+// device's audio that much earlier, so every output and input lines up with the Octo.
+const SYNC_HELP = 'Additional sync delay: latency this device adds that its driver does not ' +
+  'report, in ms (positive = it plays or captures later). Measure it once with a ping looped ' +
+  'through the device; Save as boot defaults keeps it.';
+const syncTitle = h => SYNC_HELP + (h && h.builtin_delay_ms
+  ? ` Built in for this device: ${h.builtin_delay_ms} ms, added to this.` : '');
+const syncBox = (id, h) => `<label class="allbox syncbox" title="${esc(syncTitle(h))}">sync delay
+  <input type="number" id="${id}" step="0.1" min="-1000" max="1000"
+    value="${h && h.sync_delay_ms ? h.sync_delay_ms : 0}"> ms</label>`;
+// Wires a sync delay box to PUT `path`; `done` gets the reply. A refusal puts the box back.
+function wireSyncBox(el, path, done) {
+  if (!el) return;
+  el.onchange = () => {
+    const v = parseFloat(el.value);
+    if (!isFinite(v)) { el.value = el.defaultValue; return; }
+    put(path, {sync_delay_ms: v})
+      .then(r => { el.defaultValue = String(r.sync_delay_ms); done(r); })
+      .catch(err => { toast(err.message); el.value = el.defaultValue; });
+  };
+}
+
 function buildSinks() {
   const list = state.sinks || [];
   sinks = list.map(sinkDesc);
@@ -1147,7 +1175,8 @@ function buildSinks() {
     <div id="${k.k}sec">
       <h2 title="${esc(k.id)}">${k.title} outputs
         <label class="allbox" title="Mute or unmute every channel of this output"><input
-          type="checkbox" id="${k.k}outsall"> mute all</label></h2>
+          type="checkbox" id="${k.k}outsall"> mute all</label>
+        ${syncBox(k.k + 'sync', list.find(h => h.id === k.id))}</h2>
       <div class="socbar">
         <label class="socon"><input type="checkbox" id="${k.k}on"> On</label>
         <span id="${k.k}state" class="pill">off</span>
@@ -1203,6 +1232,7 @@ function buildSink(sink) {
     .then(r => applySink(sink, r))
     .catch(err => { toast(err.message); syncSinkPickers(sink, sinkState[sink.k]); });
   el('rate').onchange = e => apply({sample_rate: parseInt(e.target.value, 10)});
+  wireSyncBox(el('sync'), sink.path, r => applySink(sink, r));
   el('layout').onchange = e => {
     const body = {layout: e.target.value};
     // Surround above 48 kHz is refused, so bring the rate down with it in the same request.
@@ -1250,6 +1280,11 @@ function applySink(sink, h) {
   const had = was ? was.layout : undefined;
   const hadN = was && was.outputs ? was.outputs.length : -1;
   sinkState[sink.k] = h;
+  const sync = $(sink.k + 'sync');
+  if (sync && document.activeElement !== sync && h.sync_delay_ms !== undefined) {
+    sync.value = sync.defaultValue = String(h.sync_delay_ms);
+    sync.parentNode.title = syncTitle(h);
+  }
   if (h.layout !== had || h.outputs.length !== hadN) buildSinkCards(sink, h);
   else syncSinkCards(sink, h);
   syncSinkPickers(sink, h);
