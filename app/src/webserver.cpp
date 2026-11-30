@@ -647,6 +647,20 @@ int64_t unix_ms_at(uint64_t sample, uint64_t now, double rate) {
          (rate > 0 && now > sample ? std::llround(1000.0 * (now - sample) / rate) : 0);
 }
 
+// The pings the log still holds, plus those the current freeze kept: a snapshot frozen for longer
+// than the log reaches back keeps its markers. Chronological, each sample once.
+std::vector<PingEvent> known_pings(const PingLog& log, const CaptureStore& capture) {
+  std::vector<PingEvent> out = capture.snapshot_pings();
+  const std::vector<PingEvent> live = log.recent();
+  out.insert(out.end(), live.begin(), live.end());
+  const auto by_sample = [](const PingEvent& a, const PingEvent& b) { return a.sample < b.sample; };
+  std::stable_sort(out.begin(), out.end(), by_sample);
+  out.erase(std::unique(out.begin(), out.end(),
+                        [](const PingEvent& a, const PingEvent& b) { return a.sample == b.sample; }),
+            out.end());
+  return out;
+}
+
 // The five fields shared by /api/state, /api/capture/freeze and /api/capture/status.
 json capture_json(const CaptureStatus& cs) {
   return json{{"frozen", cs.frozen},
@@ -1665,7 +1679,7 @@ void WebServer::install_routes() {
   });
 
   svr.Post("/api/capture/freeze", [this](const httplib::Request&, httplib::Response& res) {
-    const CaptureStatus cs = d_.capture.freeze(d_.engine.stats().generation);
+    const CaptureStatus cs = d_.capture.freeze(d_.engine.stats().generation, d_.ctl.ping_log.recent());
     if (!cs.frozen) return send_error(res, 503, "not enough captured audio to freeze yet");
     send_json(res, capture_json(cs));
   });
@@ -1909,7 +1923,7 @@ void WebServer::install_routes() {
 
   svr.Get("/api/pings/recent", [this](const httplib::Request&, httplib::Response& res) {
     json arr = json::array();
-    for (const auto& p : d_.ctl.ping_log.recent()) {
+    for (const auto& p : known_pings(d_.ctl.ping_log, d_.capture)) {
       arr.push_back({{"sample", p.sample}, {"variant", ping_name(static_cast<PingVariant>(p.variant))}});
     }
     send_json(res, arr);
@@ -2747,7 +2761,7 @@ void WebServer::install_routes() {
     // Keep an existing freeze; otherwise freeze for this call only.
     const CaptureStatus pre = d_.capture.status();
     const bool was_frozen = pre.frozen;
-    const CaptureStatus cs = was_frozen ? pre : d_.capture.freeze(d_.engine.stats().generation);
+    const CaptureStatus cs = was_frozen ? pre : d_.capture.freeze(d_.engine.stats().generation, d_.ctl.ping_log.recent());
     if (!cs.frozen) return send_error(res, 503, "not enough captured audio to freeze yet");
 
     const double c = 343.0;  // speed of sound, m/s
@@ -2817,7 +2831,7 @@ void WebServer::install_routes() {
     // the cause of the large bogus lags a narrow window reports.
     auto run_pings = [&] {
       Run p;
-      const auto pings = d_.ctl.ping_log.recent();  // chronological (oldest -> newest)
+      const auto pings = known_pings(d_.ctl.ping_log, d_.capture);  // chronological
       const uint64_t interval =
           static_cast<uint64_t>(std::llround(d_.ctl.ping.interval_s.load() * rate));
       for (size_t i = 0; i < pings.size(); ++i) {

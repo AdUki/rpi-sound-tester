@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "constants.h"
+#include "control.h"
 #include "ring_buffer.h"
 
 namespace st {
@@ -45,9 +46,13 @@ class CaptureStore {
  public:
   CaptureStore(const RingBuffer& ring, double rate, unsigned period);
 
-  CaptureStatus freeze(uint32_t generation);
+  // `pings`: the ping log as it stands (chronological). Those inside the copy are kept with it, so
+  // a snapshot frozen for longer than the log reaches back still has its markers.
+  CaptureStatus freeze(uint32_t generation, const std::vector<PingEvent>& pings = {});
   void resume();
   CaptureStatus status() const;
+  // The pings kept by the current freeze, chronological; empty while live.
+  std::vector<PingEvent> snapshot_pings() const;
 
   // How many recent frames the next freeze will copy. Clamped to [kCaptureMinFrames,
   // max_frames()]. Live-settable; not persisted, so it resets to the kCaptureDefaultSeconds
@@ -114,6 +119,7 @@ class CaptureStore {
   uint64_t analyze_frames_ = 0;  // recent frames the next freeze copies (<= max_frames_)
   uint64_t pending_frames_ = 0;  // resize requested while frozen; applied on resume/freeze
   CaptureStatus status_;
+  std::vector<PingEvent> snap_pings_;
 
   std::mutex fft_m_;
   std::vector<float> fa_, fb_, corr_, env_;

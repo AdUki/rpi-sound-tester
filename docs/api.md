@@ -323,7 +323,8 @@ reschedules the next ping from now.
 output at the same moment; rendered only while routed.
 
 ### `GET /api/pings/recent`
-`[{"sample": 1466240, "variant": "tick"}]` — the last 64 pings, each at the ring sample where it
+`[{"sample": 1466240, "variant": "tick"}]` — the last 64 pings, plus those inside the frozen
+snapshot (a freeze keeps them, so its markers outlive the log), chronological, each at the ring sample where it
 arrives over a cable from any output: where an OUT looped into an IN shows it (the Octo's playback
 queue and converters after it was rendered, 3 periods + 18 frames), plus the capture delay. Every
 sink plays it then too (see Sinks), so a loopback reads 0 from its marker and anything later is the

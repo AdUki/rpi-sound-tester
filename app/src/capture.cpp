@@ -138,6 +138,7 @@ bool CaptureStore::resize_snapshot(uint64_t frames, std::string* err) {
   snap_ = std::move(next);
   // The old samples are gone with the old buffer; a stale "frozen" flag would hand out zeros.
   status_ = CaptureStatus{};
+  snap_pings_.clear();
   LOG_INFO("capture: snapshot buffer now {} frames ({} MB pinned)", frames, mb_str(want));
   return true;
 }
@@ -170,7 +171,7 @@ uint64_t CaptureStore::pinned_bytes() const {
   return static_cast<uint64_t>(snap_.size()) * sizeof(float);
 }
 
-CaptureStatus CaptureStore::freeze(uint32_t generation) {
+CaptureStatus CaptureStore::freeze(uint32_t generation, const std::vector<PingEvent>& pings) {
   std::lock_guard<std::mutex> lock(m_);
 
   // Copy at most the configured analyze length, and never more than the ring can safely hand
@@ -209,6 +210,9 @@ CaptureStatus CaptureStore::freeze(uint32_t generation) {
     status_.valid_start = start;
     status_.valid_len = len;
     status_.generation = generation;
+    snap_pings_.clear();
+    for (const PingEvent& p : pings)
+      if (p.sample >= start && p.sample < n1) snap_pings_.push_back(p);
 
     LOG_INFO("freeze at sample {}: {} frames ({:.2f} s) valid", n1, len,
              static_cast<double>(len) / rate_);
@@ -216,12 +220,14 @@ CaptureStatus CaptureStore::freeze(uint32_t generation) {
   }
 
   status_ = CaptureStatus{};
+  snap_pings_.clear();
   return status_;
 }
 
 void CaptureStore::resume() {
   std::lock_guard<std::mutex> lock(m_);
   status_ = CaptureStatus{};
+  snap_pings_.clear();
   if (pending_frames_ != 0 && pending_frames_ * st::channels().total() != snap_.size()) {
     std::string err;
     if (!resize_snapshot(pending_frames_, &err)) LOG_WARN("capture: deferred resize failed: {}", err);
@@ -231,6 +237,11 @@ void CaptureStore::resume() {
 CaptureStatus CaptureStore::status() const {
   std::lock_guard<std::mutex> lock(m_);
   return status_;
+}
+
+std::vector<PingEvent> CaptureStore::snapshot_pings() const {
+  std::lock_guard<std::mutex> lock(m_);
+  return snap_pings_;
 }
 
 bool CaptureStore::snapshot_read(unsigned ch, uint64_t start, uint64_t len, float* out) const {
