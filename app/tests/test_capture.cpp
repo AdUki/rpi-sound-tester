@@ -383,6 +383,25 @@ void test_xcorr_needs_a_freeze(double rate) {
   CHECK(r.error.find("freeze") != std::string::npos);
 }
 
+// A snapshot keeps the pings inside it, so its markers outlive the ping log; resume drops them.
+void test_freeze_keeps_its_pings(double rate) {
+  RingBuffer ring(kRingFrames, st::channels().total(), 2 * kPeriod);
+  CaptureStore cap(ring, rate, kPeriod);
+  fill_with_delayed_copy(ring, 0, 200000, Stimulus::Broadband, rate);
+  cap.set_analyze_frames(50000);
+  const uint64_t head = ring.counter();
+  const std::vector<PingEvent> log = {{1, 0}, {head - 5000, 1}, {head - 10, 2}, {head + 3000, 1}};
+  const CaptureStatus cs = cap.freeze(0, log);
+  CHECK(cs.frozen);
+  CHECK(cs.valid_start > 1);
+  const std::vector<PingEvent> kept = cap.snapshot_pings();
+  CHECK_EQ(kept.size(), 2u);   // before the copy and not yet heard: left out
+  CHECK_EQ(kept[0].sample, head - 5000);
+  CHECK_EQ(kept[1].sample, head - 10);
+  cap.resume();
+  CHECK(cap.snapshot_pings().empty());
+}
+
 void test_window_returns_raw_and_columns(double rate) {
   RingBuffer ring(kRingFrames, st::channels().total(), 2 * kPeriod);
   CaptureStore cap(ring, rate, kPeriod);
@@ -675,6 +694,7 @@ int main() {
     test_xcorr_never_blesses_a_very_low_tone(rate);
     test_xcorr_music_stays_measurable(rate);
     test_xcorr_needs_a_freeze(rate);
+    test_freeze_keeps_its_pings(rate);
     test_window_returns_raw_and_columns(rate);
     test_window_rejects_out_of_range(rate);
     test_snapshot_frames_copies_every_channel(rate);
