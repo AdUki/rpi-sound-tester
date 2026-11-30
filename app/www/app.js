@@ -52,8 +52,14 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
 const netAvailable = [];
 const inputAvailable = ch => isNetInput(ch) ? netAvailable[ch - NET_BASE] === true
   : inputKind[ch] === 'device' ? deviceActive[ch] === true : true;
-const inputLabel = ch => inputNames[ch] ||
+// What the console calls an input, everywhere it names one (cards, pickers, scope lanes, captions):
+// the daemon's label — IN n for the engine card, NET n, or the device's own ("HDA Intel PCH:
+// ALC897 Analog L") — so one input never reads as "IN 13" in one place and its card name in
+// another. inputText is the plain string, for a canvas or a title; inputLabel is it escaped, for
+// markup.
+const inputText = ch => inputNames[ch] ||
   (isNetInput(ch) ? `NET ${ch - NET_BASE + 1}` : `IN ${ch + 1}`);
+const inputLabel = ch => esc(inputText(ch));
 
 // Takes each column's kind, label and whether a device is on it from state.inputs. True when a
 // device input came or went, which is when the cards and lanes need building again.
@@ -61,7 +67,7 @@ function applyInputMeta(inputs) {
   let changed = false;
   (inputs || []).forEach(i => {
     const kind = i.kind || (i.ch >= NIN_LOCAL ? 'net' : 'local');
-    const label = i.label ? esc(i.label) : '';
+    const label = i.label || '';
     const dev = kind === 'device' && i.active !== false;
     if (inputKind[i.ch] !== kind || inputNames[i.ch] !== label || deviceActive[i.ch] !== dev) changed = true;
     inputKind[i.ch] = kind;
@@ -1722,7 +1728,7 @@ function refreshNet() {
 
     const forget = !!state.limits.net_forget;
     $('netchans').innerHTML = n.channels.map(c => {
-      const label = `NET ${c.channel + 1}`;
+      const label = inputLabel(NET_BASE + c.channel);
       // Who is on it, or — once they have gone — who was, since the channel is kept for them and
       // any routing set up against it still refers to that machine.
       const part = c.stream_count > 1 ? ` <span class="muted">${c.stream_index}/${c.stream_count}</span>` : '';
@@ -2039,7 +2045,8 @@ function renderBt(b) {
   const inp = b.input;
   if (idle($('btinen'))) $('btinen').checked = !!inp.enabled;
   const nets = inp.input >= 0
-    ? ` → ${inputLabel(inp.input)}${inp.channels > 1 ? '+' + (inp.input - NIN_LOCAL + inp.channels) : ''}` : '';
+    ? ` → ${inputText(inp.input)}${inp.channels > 1
+        ? (inp.channels === 2 ? ' + ' : '…') + inputText(inp.input + inp.channels - 1) : ''}` : '';
   $('btinstate').textContent = !inp.enabled ? 'off'
     : inp.state === 'streaming' ? `streaming from ${inp.name}, ${btKhz(inp.rate)}${nets}`
     : inp.state === 'error' ? inp.error
@@ -2980,7 +2987,7 @@ function drawScope() {
     g.beginPath(); g.moveTo(0, top); g.lineTo(w, top); g.stroke();
 
     g.fillStyle = '#8b93a3';
-    g.fillText('IN ' + (ch + 1), 6, top + 14);
+    g.fillText(inputText(ch), 6, top + 14);
 
     g.strokeStyle = wave;
     let drew = false;
@@ -2994,7 +3001,7 @@ function drawScope() {
         const dx = toX(sc.start), dw = toX(sc.start + sc.len) - dx;
         g.drawImage(sc.off, 0, 0, sc.ncols, sc.nbins, dx, top, dw, lh);
         g.fillStyle = '#cdd3de';
-        g.fillText('IN ' + (ch + 1), 6, top + 14);
+        g.fillText(inputText(ch), 6, top + 14);
         drew = true;
       } else {
         g.fillStyle = '#8b93a3';
@@ -3166,7 +3173,7 @@ function drawScope() {
     // A caption naming the pair the chips belong to (and, live, why there are no numbers yet). Top
     // right, clear of the lane labels (top left) and the delay chips (along the bottom).
     if (a && b) {
-      const pair = `${inputLabel(a - 1)} → ${inputLabel(b - 1)}`;
+      const pair = `${inputText(a - 1)} → ${inputText(b - 1)}`;
       const cap = srvFrozen() ? `Δ ${pair}` : `Δ ${pair} — Analyze to measure`;
       g.textAlign = 'right';
       const tw = g.measureText(cap).width;
