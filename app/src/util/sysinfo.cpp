@@ -1,14 +1,18 @@
 #include "util/sysinfo.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -52,23 +56,67 @@ MemInfo sample_mem() {
   return m;
 }
 
+// Asks the VideoCore firmware for its throttle bitmask over the mailbox (/dev/vcio, what vcgencmd
+// uses). Request value 0 clears no sticky bit. The kernel's sysfs get_throttled is deprecated (it
+// WARNs with a backtrace on first read) and only echoes the hwmon driver's last answer.
+bool firmware_throttled(uint32_t& bits) {
+  const int fd = open("/dev/vcio", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  constexpr uint32_t kGetThrottled = 0x00030046;
+  alignas(16) uint32_t msg[7] = {sizeof(msg), 0, kGetThrottled, 4, 0, 0, 0};
+  const bool ok = ioctl(fd, _IOWR(100, 0, char*), msg) >= 0 && msg[1] == 0x80000000u &&
+                  (msg[4] & 0x80000000u);
+  close(fd);
+  if (ok) bits = msg[5];
+  return ok;
+}
+
+// The hwmon driver polls the same register every 2 s and *clears* its sticky bits each time, so
+// they only ever cover the last poll interval. Its in0_lcrit_alarm holds an under-voltage seen in
+// one such interval for the next, which catches a blip between two of our 1 Hz reads.
+bool hwmon_under_voltage(bool& alarm) {
+  static const std::string path = [] {
+    DIR* d = opendir("/sys/class/hwmon");
+    std::string found;
+    if (!d) return found;
+    while (dirent* e = readdir(d)) {
+      const std::string dir = std::string("/sys/class/hwmon/") + e->d_name;
+      std::ifstream n(dir + "/name");
+      std::string name;
+      if (n >> name && name == "rpi_volt") {
+        found = dir + "/in0_lcrit_alarm";
+        break;
+      }
+    }
+    closedir(d);
+    return found;
+  }();
+  if (path.empty()) return false;
+  std::ifstream f(path);
+  int v = 0;
+  if (!(f >> v)) return false;
+  alarm = v != 0;
+  return true;
+}
+
 ThrottleInfo sample_throttle() {
   ThrottleInfo t;
-  // The Pi's VideoCore firmware publishes one bitmask here. There is no other way to learn that
-  // the 5 V rail is sagging — Linux itself has no idea.
-  std::ifstream f("/sys/devices/platform/soc/soc:firmware/get_throttled");
-  if (!f) return t;
-  std::string hex;
-  f >> hex;
-  if (hex.empty()) return t;
-
-  const unsigned long bits = std::strtoul(hex.c_str(), nullptr, 16);
+  uint32_t bits = 0;
+  bool uv_alarm = false;
+  const bool fw = firmware_throttled(bits);
+  const bool hw = hwmon_under_voltage(uv_alarm);
+  if (!fw && !hw) return t;
   t.available = true;
   t.under_voltage = bits & (1u << 0);
   t.freq_capped = bits & (1u << 1);
   t.throttled = bits & (1u << 2);
-  t.under_voltage_seen = bits & (1u << 16);
-  t.throttled_seen = bits & (1u << 18);
+
+  // The firmware's own "since boot" bits do not survive the hwmon driver, so latch them here.
+  static std::atomic<bool> uv_seen{false}, thr_seen{false};
+  if ((bits & ((1u << 0) | (1u << 16))) || uv_alarm) uv_seen.store(true);
+  if (bits & ((1u << 2) | (1u << 18))) thr_seen.store(true);
+  t.under_voltage_seen = uv_seen.load();
+  t.throttled_seen = thr_seen.load();
   return t;
 }
 

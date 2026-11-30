@@ -14,8 +14,8 @@ struct ThrottleInfo {
   bool under_voltage = false;      // right now
   bool throttled = false;          // right now
   bool freq_capped = false;        // right now
-  bool under_voltage_seen = false;  // at some point since boot
-  bool throttled_seen = false;      // at some point since boot
+  bool under_voltage_seen = false;  // at some point since the daemon started
+  bool throttled_seen = false;      // at some point since the daemon started
 };
 
 struct MemInfo {

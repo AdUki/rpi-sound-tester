@@ -48,7 +48,8 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
   `generation` (bumps on every xrun), `samples` (the sample counter), `last_error`.
 - `system` — `cpu_pct`, `cpu_cores[]`, `temp_c`, `uptime_s`, `mem` {`total_kb`, `used_kb`,
   `available_kb`}, `throttle` {`available` (false off a Pi), `under_voltage`, `throttled`,
-  `freq_capped`, `under_voltage_seen`, `throttled_seen`}, `sync_errors`, `hostname`, `ips`,
+  `freq_capped`, `under_voltage_seen`, `throttled_seen` (both since the daemon started)},
+  `sync_errors`, `hostname`, `ips`,
   `has_saved_config`, `data_persistent`, `listen_streams` (open listen streams),
   `loopback_offset_samples` (config.json only).
 - `limits`:

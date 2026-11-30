@@ -3678,7 +3678,7 @@ function renderPower(t) {
   if (!(now || seen)) return;
   $('powertext').textContent = now
     ? 'Happening right now' + (t.throttled || t.freq_capped ? ' — the CPU is being throttled.' : '.')
-    : 'It happened earlier in this boot; the supply is marginal.';
+    : 'It happened earlier; the supply is marginal.';
 }
 
 function buildSystem() {
