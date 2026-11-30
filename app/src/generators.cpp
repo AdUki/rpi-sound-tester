@@ -15,6 +15,9 @@ PingShape ping_shape(PingVariant v) {
   switch (v) {
     case PingVariant::Bing: return {1000.0f, 0.060f, 0.020f};
     case PingVariant::Bong: return {440.0f, 0.250f, 0.080f};
+    // Buk is the tick 50x slower, 60 Hz for a subwoofer: the same ~1.2 cycles per decay time
+    // constant and the same 12.5 time constants long, so it rings down the same.
+    case PingVariant::Buk: return {60.0f, 0.250f, 0.020f};
     // Tick is the measurement stimulus, so it decays in well under one carrier ring-down.
     // A tone burst that rings for many cycles correlates almost as well one carrier period
     // away as it does at the true lag: measured peak-to-rival ratio is 1.3 at tau=2.5 ms

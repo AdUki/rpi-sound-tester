@@ -1460,7 +1460,7 @@ void WebServer::install_routes() {
     if (j.contains("variant")) {
       PingVariant v;
       if (!parse_ping(j["variant"].get<std::string>(), &v)) {
-        return send_error(res, 400, "variant must be tick, bing or bong");
+        return send_error(res, 400, "variant must be tick, bing, bong or buk");
       }
       d_.ctl.ping.variant.store(static_cast<uint8_t>(v));
     }

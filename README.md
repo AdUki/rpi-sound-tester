@@ -14,8 +14,8 @@ Features:
   measurements that ignore its steady noise (medium/hard).
 - **Outputs:** 8 Octo DACs, plus every other playback device as a runtime **sink**: HDMI (mono to
   7.1), the Pi's 3.5 mm jack, USB, Bluetooth speaker. Any input to any output; sine, white/pink
-  noise, tick/bing/bong pings, a looping melody. Sinks share the sample axis, so TV/AVR latency
-  measures like a DAC's.
+  noise, tick/bing/bong/buk pings, a looping melody. Sinks share the sample axis, so TV/AVR
+  latency measures like a DAC's.
 - **Bluetooth (A2DP both ways, Pi 3):** scan/pair/connect from the browser, nothing to confirm. A
   speaker is an output (its buttons pick the signal); a phone lands on an input pair. Pairings
   survive reboots.

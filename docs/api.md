@@ -312,8 +312,10 @@ leakage in THD+N).
 `{"mode": "white", "level_db": -20.0}` — `white` | `pink`.
 
 ### `PUT /api/generators/ping`
-`{"variant": "tick", "interval_s": 2.0, "level_db": -20.0}` — `tick` | `bing` | `bong`; use `tick`
-(broadband, sharp correlation peak) for delays. Any change reschedules the next ping from now.
+`{"variant": "tick", "interval_s": 2.0, "level_db": -20.0}` — `tick` | `bing` | `bong` | `buk`;
+use `tick` (broadband, sharp correlation peak) for delays. `buk` is the tick 50× slower: a 60 Hz
+decaying sine (20 ms time constant, 250 ms), the same ring-down in a subwoofer's band. Any change
+reschedules the next ping from now.
 
 ### `PUT /api/generators/music`
 `{"level_db": -20.0}` — 12.8 s "Ode to Joy" loop with bass, for listening tests. Same bar on every

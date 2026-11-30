@@ -380,15 +380,17 @@
   </div>
   <div class="card">
     <h3>Ping <span class="muted">(multiroom)</span></h3>
-    <p class="muted small">Pick the ping sound — <em>tick</em>, <em>bing</em> or <em>bong</em> —
-      straight from an output's <strong>Source</strong> list. Interval and level below apply to
-      whichever one is playing.</p>
+    <p class="muted small">Pick the ping sound — <em>tick</em>, <em>bing</em>, <em>bong</em> or
+      <em>buk</em> — straight from an output's <strong>Source</strong> list. Interval and level
+      below apply to whichever one is playing.</p>
     <label>Interval <input type="number" id="pinginterval" min="0.5" max="60" step="0.5"> s</label>
     <label>Level <input type="range" id="pinglevel" min="-60" max="0" step="0.5">
       <span id="pinglevelv" class="mono val"></span> dBFS</label>
-    <p class="muted small"><em>tick</em> (3 kHz, sharp) is the only one that decays fast enough for an
+    <p class="muted small"><em>tick</em> (3 kHz, sharp) decays fast enough for an
       unambiguous correlation peak — measure with it. <em>bing</em> (1 kHz, 60 ms) and <em>bong</em>
-      (440 Hz, 250 ms) ring for many cycles and are meant to be heard, not measured.</p>
+      (440 Hz, 250 ms) ring for many cycles and are meant to be heard, not measured.
+      <em>buk</em> is the tick at 60 Hz (250 ms): the same sharp ring-down in a band only a
+      subwoofer plays.</p>
     <h4>Recent emissions</h4>
     <div id="pinglog" class="mono small"></div>
   </div>

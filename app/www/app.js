@@ -1009,7 +1009,7 @@ function setInputGainLabel(ch, db) {
   el.classList.toggle('active', db !== 0);
 }
 
-// The ping generator has one global variant (tick/bing/bong) shared by every output routed to it.
+// The ping generator has one global variant (tick/bing/bong/buk) shared by every output routed to it.
 // We surface those variants directly in each output's Source list — picking one both routes the
 // output to the ping generator and sets that shared variant — so there is no separate control to
 // hunt for. Value form: "ping:<variant>".
@@ -1050,6 +1050,7 @@ function optsFor(sel) {
       '<option value="ping:tick">Test: tick</option>',
       '<option value="ping:bing">Test: bing</option>',
       '<option value="ping:bong">Test: bong</option>',
+      '<option value="ping:buk">Test: buk (60 Hz tick)</option>',
       '<option value="genmusic">Music</option>',
     ])
     .join('');

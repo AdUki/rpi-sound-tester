@@ -15,7 +15,7 @@ namespace st {
 enum class SourceType : uint8_t { Silence = 0, Input = 1, Gen = 2 };
 enum class GenId : uint8_t { Sine = 0, Noise = 1, Ping = 2, Music = 3, Count = 4 };
 enum class NoiseMode : uint8_t { White = 0, Pink = 1 };
-enum class PingVariant : uint8_t { Tick = 0, Bing = 1, Bong = 2 };
+enum class PingVariant : uint8_t { Tick = 0, Bing = 1, Bong = 2, Buk = 3 };
 enum class Denoise : uint8_t { Off = 0, Soft = 1, Medium = 2, Hard = 3 };
 
 // InputControl::denoise: the level in the low two bits, bit 7 set for 60 Hz mains (else 50).
@@ -319,6 +319,7 @@ inline const char* ping_name(PingVariant v) {
   switch (v) {
     case PingVariant::Bing: return "bing";
     case PingVariant::Bong: return "bong";
+    case PingVariant::Buk: return "buk";
     default: return "tick";
   }
 }
@@ -327,6 +328,7 @@ inline bool parse_ping(const std::string& s, PingVariant* out) {
   if (s == "tick") { *out = PingVariant::Tick; return true; }
   if (s == "bing") { *out = PingVariant::Bing; return true; }
   if (s == "bong") { *out = PingVariant::Bong; return true; }
+  if (s == "buk") { *out = PingVariant::Buk; return true; }
   return false;
 }
 
