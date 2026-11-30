@@ -1,9 +1,11 @@
 #include "sink_out.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "channel_layout.h"
@@ -436,7 +438,35 @@ void test_device_defaults() {
 
 }  // namespace
 
+// A sink reads the engine's position from the anchor every chunk while the audio thread publishes
+// it every block. A reader that meets a publish in progress must wait it out, never report "no
+// anchor": the sink took that 0 as its position and re-anchored tens of seconds off.
+void test_anchor_read_never_fails_while_published() {
+  st::TimeAnchor anchor;
+  uint64_t n = 0, t = 0;
+  CHECK(!anchor.read(&n, &t));  // nothing published yet
+  anchor.publish(1, 7);
+
+  std::atomic<bool> stop{false};
+  std::thread writer([&] {
+    for (uint64_t k = 2; !stop.load(std::memory_order_relaxed); ++k) anchor.publish(k, 7 * k);
+  });
+  unsigned failed = 0, torn = 0;
+  for (int i = 0; i < 2000000; ++i) {
+    if (!anchor.read(&n, &t)) {
+      ++failed;
+      continue;
+    }
+    if (t != 7 * n) ++torn;
+  }
+  stop.store(true);
+  writer.join();
+  CHECK_EQ(failed, 0u);
+  CHECK_EQ(torn, 0u);
+}
+
 int main() {
+  test_anchor_read_never_fails_while_published();
   test_pull_tracks_absolute_index();
   test_pull_starved_leaves_the_reader_alone();
   test_pull_lapped_is_reported();
