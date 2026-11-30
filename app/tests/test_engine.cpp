@@ -86,6 +86,9 @@ namespace {
 
 // The period both boards run, and the one an EngineOptions left alone asks for.
 constexpr size_t kPeriod = kTestPeriod;
+// The engine card's loopback latency at kPeriod (AlsaLinkedBackend's BackendShape::output_latency):
+// where a ping it renders at n is logged, before any capture delay.
+constexpr unsigned kOctoLatency = kOctoPrefillPeriods * kPeriod + kOctoConverterFrames;
 // What `make run` passes as --sim-stagger, and what CLAUDE.md's 137/274 reading assumes.
 constexpr unsigned kStagger = 137;
 // The simulated card adds white noise of this amplitude to every input it loops back (run_sim).
@@ -480,10 +483,83 @@ void test_ping_log_names_where_the_ring_shows_it(unsigned rate) {
   CHECK_EQ(ref.size(), 1u);
   CHECK_EQ(log.size(), 1u);
   if (!ref.empty()) CHECK_EQ(ref[0].sample, first);
+  // Where a loopback of the card shows it: its playback queue and converters later, and the
+  // capture delay on top.
   if (!log.empty()) {
-    CHECK_EQ(log[0].sample, first + kDelay);
+    CHECK_EQ(log[0].sample, first + kOctoLatency + kDelay);
     CHECK_EQ(log[0].variant, static_cast<uint8_t>(PingVariant::Tick));
   }
+}
+
+// Every output sounds together. A sink holding more latency than the card is fed the generators
+// that much early, one holding less that much late, while the card's own outputs play the index
+// they are rendered for. Generators are rendered ahead by the most any open sink needs, and the
+// indices that horizon skips when it first moves out are silence rather than a lap-old history.
+// The ping is logged once, where the card's loopback shows it, whatever the sinks do. A sink
+// switched off (or closed, latency 0) asks for nothing.
+void test_sinks_play_the_generators_in_step_with_the_card(unsigned rate) {
+  BlockRig r(rate);
+  RingBuffer hdmi(kSinkRingFrames, kMaxSinkWidth, 256);
+  RingBuffer usb(kSinkRingFrames, kMaxSinkWidth, 256);
+  RingBuffer off(kSinkRingFrames, kMaxSinkWidth, 256);
+  r.engine.set_sink_ring(0, &hdmi);
+  r.engine.set_sink_ring(1, &usb);
+  r.engine.set_sink_ring(2, &off);
+  constexpr unsigned kHdmiAhead = 3000, kUsbBehind = 500;
+  for (unsigned s = 0; s < 3; ++s) {
+    r.ctl.sinks[s].layout.store(static_cast<uint8_t>(SinkLayout::Stereo));
+    r.ctl.sinks[s].outputs[kSpkL].source.store(gen_src(GenId::Music));
+    r.ctl.sinks[s].outputs[kSpkR].source.store(gen_src(GenId::Ping));
+  }
+  r.ctl.sinks[0].enabled.store(true);
+  r.ctl.sinks[0].latency_frames.store(kOctoLatency + kHdmiAhead);
+  r.ctl.sinks[1].enabled.store(true);
+  r.ctl.sinks[1].latency_frames.store(kOctoLatency - kUsbBehind);
+  r.ctl.sinks[2].latency_frames.store(kOctoLatency + 50000);  // switched off: plays nothing
+  r.ctl.outputs[0].source.store(gen_src(GenId::Music));
+  r.ctl.ping.interval_s.store(kPingIntervalS);
+
+  // The melody is a pure function of the index: what each output must play is known exactly.
+  Generators ref;
+  ref.init(rate);
+  std::vector<float> want(kPeriod);
+  auto music_at = [&](uint64_t at) {
+    ref.render_music(at, kPeriod, db_to_lin(r.ctl.music.level_db.load()), want.data());
+    return want;
+  };
+  const uint64_t first = first_ping(rate);
+  bool card_ok = true, hdmi_ok = true, usb_ok = true, skipped_silent = true;
+  while (r.ring.counter() < first + kPeriod) {
+    const uint64_t n = r.block(code);
+    // The first block moves the horizon out: the card's indices it skipped were never rendered.
+    const std::vector<float> card = music_at(n);
+    for (size_t i = 0; i < kPeriod; ++i) {
+      if (n + i < kHdmiAhead) skipped_silent &= r.out_at(i, 0) == 0.0f;
+      else card_ok &= r.out_at(i, 0) == card[i];
+    }
+    const std::vector<float> h = music_at(n + kHdmiAhead);
+    std::vector<float> b(kPeriod * kMaxSinkWidth);
+    CHECK(hdmi.read_interleaved(n, kPeriod, b.data()));
+    for (size_t i = 0; i < kPeriod; ++i) hdmi_ok &= b[i * kMaxSinkWidth] == h[i];
+    // Behind the card: before the first rendered index it reads silence too.
+    if (n >= kUsbBehind) {
+      const std::vector<float> u = music_at(n - kUsbBehind);
+      CHECK(usb.read_interleaved(n, kPeriod, b.data()));
+      for (size_t i = 0; i < kPeriod; ++i)
+        usb_ok &= b[i * kMaxSinkWidth] == (n + i - kUsbBehind < kHdmiAhead ? 0.0f : u[i]);
+    }
+  }
+  CHECK(card_ok);
+  CHECK(hdmi_ok);
+  CHECK(usb_ok);
+  CHECK(skipped_silent);
+
+  // One ping, logged where the card's loopback shows it. The schedule counts from the first index
+  // rendered, kHdmiAhead in, so it is rendered (kHdmiAhead early) for index first + kHdmiAhead.
+  const std::vector<PingEvent> log = r.ctl.ping_log.recent();
+  CHECK_EQ(log.size(), 1u);
+  if (!log.empty()) CHECK_EQ(log[0].sample, first + kHdmiAhead + kOctoLatency);
+  CHECK(r.ring.counter() >= first);
 }
 
 // Every DAC output is route_output() of its own OutputControl over the live, gained block and the
@@ -822,11 +898,12 @@ void test_sim_loops_outputs_back_staggered(unsigned rate) {
   for (uint64_t n = 0; n < head; n += kPeriod)
     ref.render(n, kPeriod, rig.ctl, sine.data(), noise.data(), ping.data() + n, nullptr, ref_log);
 
-  // Logged at the tick's own sample, with no capture delay in force; a run that went on longer than
-  // asked has later ones, one interval apart.
+  // Logged where IN 1 shows the tick, with no capture delay in force; a run that went on longer
+  // than asked has later ones, one interval apart.
   const std::vector<PingEvent> log = rig.ctl.ping_log.recent();
   CHECK(!log.empty());
-  for (size_t k = 0; k < log.size(); ++k) CHECK_EQ(log[k].sample, first * (k + 1));
+  // The simulated card loops OUT 1 into IN 1 one period later: that is where each is logged.
+  for (size_t k = 0; k < log.size(); ++k) CHECK_EQ(log[k].sample, first * (k + 1) + kPeriod);
 
   std::vector<float> x(until);
   for (unsigned c = 0; c < kInputs; ++c) {
@@ -1333,6 +1410,7 @@ int main() {
     test_capture_delay_realigns_the_ring(rate);
     test_capture_delay_shorter_than_a_block(rate);
     test_ping_log_names_where_the_ring_shows_it(rate);
+    test_sinks_play_the_generators_in_step_with_the_card(rate);
     test_each_dac_renders_its_route(rate);
     test_sink_rings_are_written_every_block(rate);
     test_a_sink_ring_of_another_width_is_refused(rate);

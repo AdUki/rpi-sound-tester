@@ -238,6 +238,10 @@ struct SinkControl {
   // Indexed by channel: HDMI's speakers (L R C LFE Ls Rs Lb Rb), any other device's channels in
   // its own order. All eight keep their routing whatever the layout; only the layout's are played.
   std::array<OutputControl, kMaxSinkWidth> outputs;
+  // The latency the sink's servo holds, in engine frames: what is played at n leaves the device at
+  // n + this. 0 while the device is not open. Written by the sink's thread, read by the audio
+  // thread to log a ping played only here where it will arrive, not where it was rendered.
+  std::atomic<uint32_t> latency_frames{0};
 };
 
 // The layout in force on a sink, whatever was stored: the audio thread and the sink's thread both

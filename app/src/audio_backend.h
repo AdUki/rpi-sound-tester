@@ -41,6 +41,10 @@ struct BackendShape {
   unsigned capture_channels = 0;   // slots in one capture frame
   unsigned playback_channels = 0;  // slots in one playback frame
   const char* format = "";
+  // Frames from rendering ring index n to where an OUT looped into an IN shows it in the ring: the
+  // playback queue plus the converters. 0 with no outputs. The engine logs a ping there and plays
+  // its sinks early by whatever latency they hold beyond it, so every output sounds together.
+  unsigned output_latency = 0;
 };
 
 // Where the engine's blocks come from and go to: the card, or something standing in for it. The

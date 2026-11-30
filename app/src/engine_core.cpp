@@ -78,7 +78,7 @@ bool EngineCore::set_sink_ring(unsigned slot, RingBuffer* ring) {
   return ok;
 }
 
-void EngineCore::size_buffers(unsigned period) {
+void EngineCore::size_buffers(unsigned period, unsigned output_latency) {
   // The driver may have renegotiated the period, so size the DSP buffers only once it has
   // agreed to something.
   const unsigned total = channels().total();
@@ -105,6 +105,19 @@ void EngineCore::size_buffers(unsigned period) {
   gen_ping_.assign(period, 0.0f);
   gen_music_.assign(period, 0.0f);
   gen_.init(rate_);
+  output_latency_ = output_latency;
+  gen_ahead_ = 0;
+  gen_ahead_max_ = static_cast<unsigned>(kGenAheadMaxS * rate_);
+  {
+    // Ahead up to gen_ahead_max_, behind up to output_latency_ (a sink faster than the card), and
+    // the block being rendered.
+    const size_t want = static_cast<size_t>(gen_ahead_max_) + output_latency + 2 * period;
+    size_t p = 1;
+    while (p < want) p <<= 1;
+    gen_hist_len_ = p;
+    gen_hist_.assign(4 * p, 0.0f);
+  }
+  gen_view_.assign(4 * static_cast<size_t>(period), 0.0f);
   hum_max_ = static_cast<unsigned>(std::lround(rate_ / 50.0));
   hum_lines_.assign(static_cast<size_t>(kMaxInputs) * 2 * hum_max_, 0.0f);
   hum_.fill(HumState{});
@@ -253,10 +266,34 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
   SinkFeed sinks[kMaxSinks];
   for (unsigned s = 0; s < kMaxSinks; ++s) sinks[s] = sink_feed(sink_rings_[s], ctl_.sinks[s]);
 
-  // Outputs play at n, undelayed — but capture is held back by cap_delay_frames_, so a ping
-  // emitted now shows up in the ring that much later. The log records where it will APPEAR, not
-  // where it was emitted, or the scope's ping markers and genie/sync would both aim a full
-  // second wide of the arrival the moment a network channel is in use.
+  // Every output sounds together: the sinks are fed the generators early by whatever latency they
+  // hold beyond the engine card's (see gen_hist_). A closed sink (latency 0) or one switched off
+  // plays nothing, and needs nothing.
+  int64_t sink_ahead[kMaxSinks] = {};
+  unsigned ahead = 0;
+  for (unsigned s = 0; s < kMaxSinks; ++s) {
+    if (!sinks[s].ring || sinks[s].speakers == 0) continue;
+    const uint32_t l = ctl_.sinks[s].latency_frames.load(std::memory_order_relaxed);
+    if (l == 0) continue;
+    sink_ahead[s] = std::clamp<int64_t>(static_cast<int64_t>(l) - output_latency_,
+                                        -static_cast<int64_t>(output_latency_), gen_ahead_max_);
+    ahead = std::max<unsigned>(ahead, static_cast<unsigned>(std::max<int64_t>(0, sink_ahead[s])));
+  }
+  if (ahead > gen_ahead_) {
+    // Further ahead now: the indices between the old horizon and the new one were never rendered.
+    // Silence them, rather than play whatever a lap of the history left there.
+    for (uint64_t t = n + gen_ahead_; t < n + ahead; ++t)
+      for (size_t b = 0; b < 4; ++b) gen_hist_[b * gen_hist_len_ + (t & (gen_hist_len_ - 1))] = 0.0f;
+  }
+  // Nearer: the generators render indices again that they already did. The tone carries on, a
+  // ping already scheduled comes that much later.
+  gen_ahead_ = ahead;
+
+  // A ping is logged where it will APPEAR in the ring: the engine card plays the index it was
+  // rendered for output_latency_ after it is written (a loopback of it reads 0 from its marker),
+  // and capture is held back by cap_delay_frames_ on top, or the scope's ping markers and
+  // genie/sync would both aim a full second wide of the arrival the moment a network channel is
+  // in use. Every sink plays it then too.
   //
   // The melody is rendered only while something plays it. It is a pure function of n, so the
   // blocks it skips cost it nothing: it picks up at the right place in the tune on its own.
@@ -266,12 +303,21 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     for (unsigned c = 0; c < sinks[s].speakers; ++c)
       want_music |= routes_gen(ctl_.sinks[s].outputs[c], GenId::Music);
   if (!want_music) std::fill(gen_music_.begin(), gen_music_.begin() + frames, 0.0f);
-  gen_.render(n, frames, ctl_, gen_sine_.data(), gen_noise_.data(), gen_ping_.data(),
-              want_music ? gen_music_.data() : nullptr, ctl_.ping_log, cap_delay_frames_);
+  const uint64_t rendered_at = n + gen_ahead_;
+  gen_.render(rendered_at, frames, ctl_, gen_sine_.data(), gen_noise_.data(), gen_ping_.data(),
+              want_music ? gen_music_.data() : nullptr, ctl_.ping_log,
+              uint64_t{cap_delay_frames_} + output_latency_);
+  {
+    const float* bus[4] = {gen_sine_.data(), gen_noise_.data(), gen_ping_.data(), gen_music_.data()};
+    const size_t mask = gen_hist_len_ - 1;
+    for (size_t b = 0; b < 4; ++b) {
+      float* h = gen_hist_.data() + b * gen_hist_len_;
+      for (size_t i = 0; i < frames; ++i) h[(rendered_at + i) & mask] = bus[b][i];
+    }
+  }
 
-  const float* gens[static_cast<size_t>(GenId::Count)] = {gen_sine_.data(), gen_noise_.data(),
-                                                          gen_ping_.data(), gen_music_.data()};
-
+  const float* gens[static_cast<size_t>(GenId::Count)];
+  gen_view(n, rendered_at, frames, gens);
   // A board with no engine card has no outputs of its own; out8 stays silent.
   for (unsigned o = 0; o < lay.outputs; ++o) {
     route_output<kOutputs>(ctl_.outputs[o], n, frames, in_all, total, gens, gen_,
@@ -279,8 +325,28 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
   }
 
   for (unsigned s = 0; s < kMaxSinks; ++s) {
+    if (sinks[s].ring && sinks[s].speakers != 0)
+      gen_view(static_cast<uint64_t>(static_cast<int64_t>(n) + sink_ahead[s]), rendered_at, frames, gens);
     feed_sink(sinks[s], ctl_.sinks[s].outputs.data(), n, frames, in_all, total, gens, gen_,
               identify_frames_, sink_block_.data());
+  }
+}
+
+void EngineCore::gen_view(uint64_t at, uint64_t rendered_at, size_t frames, const float** gens) {
+  if (at == rendered_at) {
+    gens[0] = gen_sine_.data();
+    gens[1] = gen_noise_.data();
+    gens[2] = gen_ping_.data();
+    gens[3] = gen_music_.data();
+    return;
+  }
+  const size_t mask = gen_hist_len_ - 1;
+  const size_t period = gen_view_.size() / 4;
+  for (size_t b = 0; b < 4; ++b) {
+    const float* h = gen_hist_.data() + b * gen_hist_len_;
+    float* v = gen_view_.data() + b * period;
+    for (size_t i = 0; i < frames; ++i) v[i] = h[(at + i) & mask];
+    gens[b] = v;
   }
 }
 

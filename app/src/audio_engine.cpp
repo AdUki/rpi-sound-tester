@@ -128,7 +128,7 @@ void AudioEngine::run_card() {
       wait_before_retry();
       continue;
     }
-    core_.size_buffers(backend_->shape().period);
+    core_.size_buffers(backend_->shape().period, backend_->shape().output_latency);
 
     if (!backend_->start()) {
       LOG_ERROR("cannot start stream: {} — retrying in {} s", error(), kReopenDelayS);
@@ -175,7 +175,7 @@ void AudioEngine::prepare() {
   const unsigned period = backend_->shape().period;
   cap_ch_.store(opt_.capture_channels, std::memory_order_relaxed);
   period_.store(period, std::memory_order_relaxed);
-  core_.size_buffers(period);
+  core_.size_buffers(period, backend_->shape().output_latency);
 }
 
 bool AudioEngine::start() {

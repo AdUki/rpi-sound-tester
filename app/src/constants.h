@@ -405,4 +405,16 @@ inline constexpr int kSyncTrustMinWindows = 10;    // sliding: kept windows a tr
 // min_confidence, else the sliding windows.
 inline constexpr size_t kSyncAutoMinPings = 3;
 
+// The Octo's playback queue: the engine primes it with this many periods of silence before the
+// first read returns, so a block written for ring index n leaves the DAC that many periods later.
+inline constexpr unsigned kOctoPrefillPeriods = 3;
+// What the CS42448's digital filters add on top, DAC and ADC together, in frames: an OUT looped
+// into an IN shows up kOctoPrefillPeriods periods plus this after the block was rendered
+// (measured on the bench at 96 kHz: 3090 frames at period 1024).
+inline constexpr unsigned kOctoConverterFrames = 18;
+// How far ahead of the engine card the generators may be rendered for a sink that holds more
+// latency than the card (HDMI ~112 ms against the Octo's ~32): a sink further behind than this
+// is aligned only this far.
+inline constexpr double kGenAheadMaxS = 1.0;
+
 }  // namespace st

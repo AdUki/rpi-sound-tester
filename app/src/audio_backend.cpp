@@ -78,7 +78,8 @@ void AlsaLinkedBackend::close() { close_alsa(); }
 bool AlsaLinkedBackend::start() { return prefill_and_start(); }
 
 BackendShape AlsaLinkedBackend::shape() const {
-  return {opt_.rate, opt_.period, cap_ch_, kOutputs, "S32_LE"};
+  return {opt_.rate, opt_.period, cap_ch_, kOutputs, "S32_LE",
+          kOctoPrefillPeriods * opt_.period + kOctoConverterFrames};
 }
 
 bool AlsaLinkedBackend::configure(snd_pcm_t* pcm, unsigned channels, const char* what) {
@@ -254,9 +255,10 @@ bool AlsaLinkedBackend::prefill_and_start() {
   }
 
   // Three periods of silence: once readi starts returning, playback still holds two
-  // periods, giving the loop ~21 ms of jitter budget before it underruns.
+  // periods, giving the loop ~21 ms of jitter budget before it underruns. It is also the output
+  // latency shape() reports, so the count is kOctoPrefillPeriods there and here.
   std::fill(raw_out_.begin(), raw_out_.end(), 0);
-  for (unsigned i = 0; i < 3; ++i) {
+  for (unsigned i = 0; i < kOctoPrefillPeriods; ++i) {
     snd_pcm_sframes_t w = snd_pcm_writei(playback_, raw_out_.data(), opt_.period);
     if (w < 0) {
       set_error(std::string("prefill writei: ") + snd_strerror(static_cast<int>(w)));
@@ -400,7 +402,8 @@ bool TimerBackend::start() {
 
 BackendShape TimerBackend::shape() const {
   if (!opt_.sim) return {opt_.rate, opt_.period, 0, 0, "none (timer)"};
-  return {opt_.rate, opt_.period, kInputs, kOutputs, "float32 (simulated)"};
+  // OUT 1 loops back into IN 1 one period later (the other channels a stagger more each).
+  return {opt_.rate, opt_.period, kInputs, kOutputs, "float32 (simulated)", opt_.period};
 }
 
 long TimerBackend::read_block(uint64_t n, float* in_all) {

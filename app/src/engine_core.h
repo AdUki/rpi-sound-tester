@@ -47,8 +47,9 @@ class EngineCore {
   void set_input_timeline(unsigned column, NetTimeline* timeline);
 
   // Sizes every block buffer for `period` frames, and starts the capture delay line and the
-  // generators afresh. Allocates, so never while a stream runs.
-  void size_buffers(unsigned period);
+  // generators afresh. `output_latency` is the engine card's (BackendShape::output_latency).
+  // Allocates, so never while a stream runs.
+  void size_buffers(unsigned period, unsigned output_latency = 0);
 
   // Publishes one captured block to the ring and produces the output block that sits on the same
   // sample axis, whichever backend captured it.
@@ -111,6 +112,22 @@ class EngineCore {
   std::vector<float> out8_;
   std::vector<float> sink_block_;  // kMaxSinkWidth wide, one sink at a time
   std::vector<float> gen_sine_, gen_noise_, gen_ping_, gen_music_;
+  // Every output sounds together. The engine card plays ring index n output_latency_ frames
+  // after rendering it, a sink latency_frames after; a sink holding more is fed the generators
+  // that much early. So the generators are rendered gen_ahead_ frames ahead (the most any open
+  // sink needs) into gen_hist_, and each output reads its own index out of it: the card n, a sink
+  // n + its latency - output_latency_ (behind the card for a faster one). gen_hist_ is the four
+  // buses one after another, gen_hist_len_ frames each (a power of two), indexed by ring index.
+  // Live inputs cannot be played early: routed to a sink they stay that sink's latency late.
+  unsigned output_latency_ = 0;
+  unsigned gen_ahead_ = 0;
+  unsigned gen_ahead_max_ = 0;
+  std::vector<float> gen_hist_;
+  size_t gen_hist_len_ = 0;
+  std::vector<float> gen_view_;  // one output's four buses, one period each
+  // The four buses at ring index `at` for `frames` frames, in gens[]: the block just rendered
+  // when `at` is its index, else gathered from gen_hist_ into gen_view_.
+  void gen_view(uint64_t at, uint64_t rendered_at, size_t frames, const float** gens);
 
   // The hum comb's delay lines: per column, hum_max_ frames of input then hum_max_ of output
   // (one 50 Hz period; 60 Hz uses the first rate/60 of each). Allocated once, for every column,

@@ -321,6 +321,7 @@ void SinkOutput::close_pcm() {
     snd_pcm_close(pcm_);
     pcm_ = nullptr;
   }
+  sctl_.latency_frames.store(0, std::memory_order_relaxed);
   open_.store(false);
   playing_.store(false);
   dev_rate_.store(0);
@@ -389,6 +390,7 @@ bool SinkOutput::anchor() {
   const double ring_lag = static_cast<double>(kSinkRingLagPeriods) * engine_.period();
   target_ = ring_lag + static_cast<double>(buffer) * rate_ / dev_rate;
   target_ms_.store(static_cast<float>(1000.0 * target_ / rate_));
+  sctl_.latency_frames.store(static_cast<uint32_t>(std::llround(target_)), std::memory_order_relaxed);
 
   // Place the reader so the first measurement already reads the target: after the first pass it
   // will have taken one chunk, and the driver will hold about a full buffer.
