@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
   bool sim = false;
   bool bluetooth = false;
   bool no_bluetooth = false;
+  bool desktop = false;
   bool verbose = false;
   bool bench_denoise = false;
   unsigned sim_stagger = 0;
@@ -153,6 +154,10 @@ int main(int argc, char** argv) {
                "Leave the radio alone even where board.json has one: a board's profile run on a "
                "desktop (make run DEVICE=...)")
       ->excludes("--bluetooth");
+  app.add_flag("--desktop", desktop,
+               "Run as on a workstation whatever board.json says: its devices' own volumes are "
+               "read and set only when asked, reboot and shutdown do nothing, Bluetooth pairings "
+               "stay with its bluetoothd (a board's profile run on a desktop: make run DEVICE=...)");
   app.add_option("--bt-adapter", bt_adapter,
                  "The Bluetooth adapter to run, as hciN or its address, where the machine has "
                  "others that are not the tester's: a desktop whose own radio PipeWire uses "
@@ -194,6 +199,7 @@ int main(int argc, char** argv) {
     LOG_WARN("no {}: running with no engine card, as on a desktop", board_path);
 
   // Command-line overrides win over the board file.
+  if (desktop) board.desktop = true;
   st::EngineOptions eopt;
   eopt.sim = sim;
   eopt.device = device.empty() ? board.engine_device : device;

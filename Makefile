@@ -135,7 +135,7 @@ ifeq ($(DEVICE),)
 	        $(foreach d,$(SINK),--sink $(d)) \
 	        --www $(APP)/www --config $(APP)/config/default-config.json --data-dir /tmp/soundtester
 else
-	@$(FAKEBT)$(BIN) $(if $(FAKEBT),--bluetooth,--no-bluetooth) --device $(DEVICE) --port $(PORT) --board $(APP)/config/boards/$(PROFILE).json \
+	@$(FAKEBT)$(BIN) $(if $(FAKEBT),--bluetooth,--no-bluetooth) --desktop --device $(DEVICE) --port $(PORT) --board $(APP)/config/boards/$(PROFILE).json \
 	        $(foreach d,$(SINK),--sink $(d)) \
 	        --www $(APP)/www --config $(APP)/config/default-config.json --data-dir /tmp/soundtester
 endif

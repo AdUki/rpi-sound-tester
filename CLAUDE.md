@@ -110,7 +110,8 @@ BlueZ = radio, bluez-alsa (meta-multimedia, 4.0.0) = audio; daemon uses sd-bus (
 `bt_agent_policy`). On only with board.json `"bluetooth": true` (recipe: `SOUNDTESTER_BLUETOOTH`)
 or `--bluetooth`. Desktop: `make run BT=fake` (tools/fake-bluez, private bus). **Never
 `--bluetooth` on the laptop's real bus** (takes its adapter and default agent). `make run DEVICE=…`
-loads a profile with a radio, so passes `--no-bluetooth`; `--sim` already has it off.
+loads a profile with a radio, so passes `--no-bluetooth` (and `--desktop`: the
+workstation's mixers are set only when asked); `--sim` already has it off.
 - **Output**: sink `bluetooth` (`kBtSinkId`) via `Devices::add_fixed_sink` (no scan finds
   bluez-alsa PCMs); `PUT /api/bluetooth/output` retargets. Sets `SinkDevice::local_queue`:
   bluez-alsa's `snd_pcm_delay` includes the speaker's varying codec/radio delay (150-900 ms); the
