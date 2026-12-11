@@ -61,11 +61,12 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
     every output plays a ping at once; its marker is where an OUT→IN loopback shows it. HDMI: CEA-861
     layouts (`sink_layout.h`); others: stereo and their own width.
 - **Denoise**: the mains comb (`EngineCore::hum_filter`) on the live path, then mic-radio's spectral
-  denoiser (`denoiser.cpp`, latency N = 42.7 ms, compensated) on the capture axis: ADC columns on the audio thread, read L ahead out of the capture
-  delay line (delay ≥ L while any runs; `kDenoiseAdcMax`); device columns on their DeviceInput
-  thread via `DevicePlacer`, written L back. Outputs routed from an ADC get only the comb.
-  `InputControl::level_step_db` (`add_level_step_db`): whoever moves a hardware capture volume
-  reports the step, so the noise estimate follows it.
+  denoiser (`denoiser.cpp`, latency N = 42.7 ms, compensated) on the capture axis: ADC columns on
+  the audio thread, read N ahead out of the capture delay line (delay ≥ N while any runs;
+  `kDenoiseAdcMax`); device columns on their DeviceInput thread via `DevicePlacer`, written N
+  back. Outputs routed from an ADC get only the comb. Gain steps (`gain_db`, and
+  `InputControl::level_step_db` via `add_level_step_db` from whoever moves a hardware capture
+  volume) rescale the noise estimate when their audio reaches the denoiser.
 - **NetAudioServer** (`net_audio.cpp`): ALSA-plugin inputs. Packets carry their absolute play
   index; `NetTimeline` places them (it *is* the jitter buffer). Ring slots
   `[channels().net_base(), device_base())`, ordinary inputs elsewhere. `net_proto.h` is plain C

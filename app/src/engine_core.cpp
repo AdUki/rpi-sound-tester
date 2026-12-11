@@ -133,8 +133,13 @@ void EngineCore::size_buffers(unsigned period, unsigned output_latency) {
     dn_in_.assign(period, 0.0f);
     dn_prime_.assign(dn_plan_->latency(), 0.0f);
     dn_gain_.fill(1.0f);
-    dn_scale_.fill(1.0f);
-    dn_scale_at_.fill(0);
+    dn_due_.fill(1.0f);
+    dn_steps_.assign(static_cast<size_t>(local) * kDnSteps, DnStep{0, 1.0f});
+    dn_step_first_.fill(0);
+    dn_step_count_.fill(0);
+    // What is waiting spans less than the line (the delay is clamped below its length), so steps
+    // this far apart leave room for the next one.
+    dn_step_merge_ = std::max<uint64_t>(1, cap_delay_len_ / (kDnSteps - 2));
   }
 }
 
@@ -265,7 +270,10 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
 
   for (unsigned c = 0; c < total; ++c) {
     const float g = input_gain(c);
-    if (c < adc_dn_.size()) note_adc_level(c, g, n);
+    if (c < adc_dn_.size()) {
+      note_adc_level(c, g, n);
+      dn_due_[c] = take_adc_steps(c, n, frames);
+    }
     if (g == 1.0f) continue;  // unity: the common case, and bit-exact — do not touch the samples
     for (size_t i = 0; i < frames; ++i) {
       in_all[i * total + c] = clampf(g * in_all[i * total + c], -1.0f, 1.0f);
@@ -277,7 +285,7 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     // trailing timeline read, which has not been through the gain loop above, so it gets the same
     // treatment here rather than a second version of the truth.
     apply_capture_delay(frames, in_all, ring_block);
-    if (adc_dn) denoise_adc(n, frames, dz, ring_block);
+    if (adc_dn) denoise_adc(frames, dz, ring_block);
     for (unsigned c = lay.net_base(); c < total; ++c) {
       const float g = input_gain(c);
       if (g == 1.0f) continue;
@@ -388,9 +396,10 @@ unsigned EngineCore::sync_capture_delay(bool device_inputs, bool adc_denoise) {
     std::fill(cap_delay_.begin(), cap_delay_.end(), 0.0f);
     cap_delay_pos_ = 0;
     cap_delay_frames_ = want;
-    // What the denoisers had in flight was read out of the old line.
+    // What the denoisers had in flight was read out of the old line, and so was the audio any
+    // queued level step applied to.
     for (Denoiser& d : adc_dn_) d.reset();
-    dn_scale_.fill(1.0f);
+    dn_step_count_.fill(0);
     generation_at_.store(ring_.counter());
     generation_.fetch_add(1);
     ctl_.capture_delay.store(want, std::memory_order_relaxed);
@@ -428,13 +437,37 @@ void EngineCore::note_adc_level(unsigned c, float g, uint64_t n) {
   InputControl& in = ctl_.inputs[c];
   if (in.level_step_db.load(std::memory_order_relaxed) != 0.0f)
     r *= std::pow(10.0f, in.level_step_db.exchange(0.0f, std::memory_order_relaxed) / 10.0f);
-  if (r != 1.0f) {
-    dn_scale_[c] *= r;
-    dn_scale_at_[c] = n;
+  if (r == 1.0f) return;
+  DnStep* const q = dn_steps_.data() + static_cast<size_t>(c) * kDnSteps;
+  unsigned& count = dn_step_count_[c];
+  if (count > 0) {
+    DnStep& last = q[(dn_step_first_[c] + count - 1) % kDnSteps];
+    if (n < last.at + dn_step_merge_ || count == kDnSteps) {
+      last.ratio *= r;
+      return;
+    }
   }
+  q[(dn_step_first_[c] + count) % kDnSteps] = DnStep{n, r};
+  ++count;
 }
 
-void EngineCore::denoise_adc(uint64_t n, size_t frames, const uint8_t* dz, float* ring_out) {
+float EngineCore::take_adc_steps(unsigned c, uint64_t n, size_t frames) {
+  unsigned& count = dn_step_count_[c];
+  if (count == 0) return 1.0f;
+  const uint64_t L = dn_plan_->latency(), d = cap_delay_frames_;
+  const uint64_t behind = d > L ? d - L : 0;  // how far behind live the denoiser reads
+  const DnStep* const q = dn_steps_.data() + static_cast<size_t>(c) * kDnSteps;
+  unsigned& first = dn_step_first_[c];
+  float r = 1.0f;
+  while (count > 0 && q[first].at + behind < n + frames) {
+    r *= q[first].ratio;
+    first = (first + 1) % kDnSteps;
+    --count;
+  }
+  return r;
+}
+
+void EngineCore::denoise_adc(size_t frames, const uint8_t* dz, float* ring_out) {
   const unsigned local = channels().local, total = channels().total();
   const size_t L = dn_plan_->latency(), d = cap_delay_frames_;
   if (d < L) return;  // cannot happen: sync_capture_delay holds d >= L while any runs
@@ -447,11 +480,10 @@ void EngineCore::denoise_adc(uint64_t n, size_t frames, const uint8_t* dz, float
       // Switched on: its history is the L frames before its first input, out of the line.
       for (size_t j = 0; j < L; ++j) dn_prime_[j] = slot(base - d + j, c);
       dn.prime(dn_prime_.data(), L);
-      dn_scale_[c] = 1.0f;
-    } else if (dn_scale_[c] != 1.0f && n + frames > dn_scale_at_[c] + (d - L)) {
-      // The stepped audio reaches its input in this block (it reads d - L behind live).
-      dn.rescale(dn_scale_[c]);
-      dn_scale_[c] = 1.0f;
+    } else if (dn_due_[c] != 1.0f) {
+      // A level step's audio reaches its input in this block (take_adc_steps). A fresh one has
+      // no estimate to move yet.
+      dn.rescale(dn_due_[c]);
     }
     for (size_t i = 0; i < frames; ++i) dn_in_[i] = slot(base + i - (d - L), c);
     dn.process(dn_in_.data(), 1, ring_out + c, total, frames, dz[c]);

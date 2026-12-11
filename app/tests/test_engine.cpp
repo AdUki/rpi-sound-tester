@@ -599,6 +599,38 @@ void test_denoise_rides_a_gain_step(unsigned rate) {
   CHECK(worst <= -(kDenoiseDepthDb[3] - 3.0));
 }
 
+// A dragged gain slider is a step every block for a while, all inside the capture delay: each one
+// reaches the estimate with its own audio, not all of them at once with the last. Up, the noise
+// would swell for as long as the drag; down, the estimate would already have followed the quieter
+// noise on its own and then be lowered again, letting the noise through for ~2 s.
+void test_denoise_rides_a_gain_drag(unsigned rate) {
+  for (const float to_db : {12.0f, -12.0f}) {
+    BlockRig r(rate);
+    r.ctl.net.delay_frames.store(rate);
+    r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Hard, 50));
+    auto sig = [](uint64_t t, unsigned c) { return c <= 1 ? hnoise(t, 0, 0.01f) : 0.0f; };
+    const uint64_t drag = 6ull * rate, drag_s = rate * 6 / 10;
+    const uint64_t from = drag + rate + rate * 3 / 10, to = drag + rate + drag_s + 2ull * rate;
+    std::vector<std::vector<float>> ring;
+    while (r.ring.counter() < to) {
+      const uint64_t at = r.ring.counter();
+      if (at >= drag) {
+        const float g = to_db * static_cast<float>(std::min<uint64_t>(at - drag, drag_s)) / drag_s;
+        r.ctl.inputs[0].gain_db.store(g);
+        r.ctl.inputs[1].gain_db.store(g);
+      }
+      const uint64_t n = r.block(sig);
+      if (n >= from) take_ring(r, n, {0, 1}, ring);
+    }
+    double worst = -200.0;
+    const size_t w = rate / 20;
+    for (size_t s = 0; s + w <= ring[0].size(); s += w)
+      worst = std::max(worst, 20.0 * std::log10(rms_of(ring[1].data() + s, w) / rms_of(ring[0].data() + s, w)));
+    std::printf("  denoise through a %+.0f dB gain drag: worst 50 ms at %.1f dB\n", to_db, worst);
+    CHECK(worst <= -(kDenoiseDepthDb[3] - 6.0));
+  }
+}
+
 // A bound device input holds the axis back by its own margin plus the denoiser's latency, so that
 // a denoised device channel, written that much earlier, keeps the same margin.
 void test_device_delay_includes_the_denoiser(unsigned rate) {
@@ -1687,6 +1719,7 @@ int main() {
     test_denoise_keeps_a_delayed_axis(rate);
     test_last_denoise_off_returns_the_axis(rate);
     test_denoise_rides_a_gain_step(rate);
+    test_denoise_rides_a_gain_drag(rate);
     test_device_delay_includes_the_denoiser(rate);
     test_capture_delay_realigns_the_ring(rate);
     test_capture_delay_shorter_than_a_block(rate);

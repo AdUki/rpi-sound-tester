@@ -89,11 +89,14 @@ class EngineCore {
   // apply_capture_delay() has pushed this block: each running column's denoiser reads the delay line
   // its latency L ahead of the capture read (d - L behind live), so its output, L late, lands on the
   // very index the raw read would have. `dz`: each column's InputControl::denoise, loaded once.
-  void denoise_adc(uint64_t n, size_t frames, const uint8_t* dz, float* ring_out);
+  void denoise_adc(size_t frames, const uint8_t* dz, float* ring_out);
   // An ADC column's gain for the block at live index `n`: a change (or a hardware step via
   // level_step_db) is queued for its denoiser, to be applied when the changed audio reaches the
   // denoiser's input.
   void note_adc_level(unsigned c, float g, uint64_t n);
+  // The product of column `c`'s queued steps whose audio reaches its denoiser's input (d - L behind
+  // live) by the end of the block at `n`, taken off its queue: 1 when there are none.
+  float take_adc_steps(unsigned c, uint64_t n, size_t frames);
 
   Control& ctl_;
   RingBuffer& ring_;
@@ -160,12 +163,26 @@ class EngineCore {
   unsigned hum_max_ = 0;
 
   // The spectral stage of the ADC columns (denoise_adc), one per local column, each with its own
-  // frame phase so their frames fall on different blocks.
+  // frame phase within the hop.
   std::vector<Denoiser> adc_dn_;
   std::vector<float> dn_in_, dn_prime_;
-  std::array<float, kMaxInputs> dn_gain_{};      // the last nonzero gain each column had
-  std::array<float, kMaxInputs> dn_scale_{};     // a pending power ratio for its denoiser (1: none)
-  std::array<uint64_t, kMaxInputs> dn_scale_at_{};  // the live index the step came at
+  std::array<float, kMaxInputs> dn_gain_{};  // the last nonzero gain each column had
+  std::array<float, kMaxInputs> dn_due_{};   // this block's take_adc_steps(), per column
+  // Each column's level steps waiting for their audio to reach its denoiser: the live index each
+  // came at and its power ratio, oldest first, a ring of kDnSteps per column. A dragged slider is a
+  // step every block, all of them inside the capture delay, and each has to reach the estimate with
+  // its own audio: all at once with the last would let the noise swell for the whole drag going up,
+  // and going down lower an estimate that has already followed the quieter noise on its own. A step
+  // within dn_step_merge_ frames of the newest is folded into it (applied at most that early), so a
+  // whole delay line's worth fits.
+  struct DnStep {
+    uint64_t at;
+    float ratio;
+  };
+  static constexpr unsigned kDnSteps = 128;
+  std::vector<DnStep> dn_steps_;
+  std::array<unsigned, kMaxInputs> dn_step_first_{}, dn_step_count_{};
+  uint64_t dn_step_merge_ = 1;
 };
 
 }  // namespace st
