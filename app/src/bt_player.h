@@ -20,8 +20,6 @@ namespace st {
 //   stop      switches the output off
 //   next      the next signal in Silence, Sine, Noise, Ping, Music, on both channels; previous back
 
-inline constexpr const char* kBtTesterArtist = "Sound Tester";
-
 // The output's signal by name, "Sine"; "Sine / Noise" when the two channels differ.
 std::string bt_tester_title(const SinkControl& s);
 // What the signal is set to, "440 Hz · -20 dBFS"; empty when there is nothing to say. The
@@ -29,8 +27,6 @@ std::string bt_tester_title(const SinkControl& s);
 std::string bt_tester_detail(const Control& c, const SinkControl& s);
 // playing | paused | stopped
 const char* bt_tester_status(const SinkControl& s);
-// One step through the signals, +1 or -1, on both channels of the output.
-void bt_tester_step(SinkControl& s, int dir);
 
 class BtTesterPlayer {
  public:

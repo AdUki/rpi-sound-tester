@@ -5,17 +5,13 @@
 
 #include <string>
 
+#include "util/clock.h"
 #include "util/dsp.h"
 #include "util/log.h"
 
 namespace st {
 
 namespace {
-
-void sleep_ms(long ms) {
-  timespec ts{ms / 1000, (ms % 1000) * 1000000L};
-  nanosleep(&ts, nullptr);
-}
 
 // The pacing loop both pacer classes share: sleep until the next chunk exists, skip forward to
 // live audio when the listener has fallen behind the ring, and advance the cursor only once

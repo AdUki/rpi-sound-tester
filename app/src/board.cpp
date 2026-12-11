@@ -20,10 +20,8 @@ bool load_board(const std::string& path, Board* out, std::string* err) {
     *out = b;
     return true;
   }
-  std::ostringstream ss;
-  ss << f.rdbuf();
   try {
-    const json j = json::parse(ss.str());
+    const json j = json::parse(f);
     if (j.contains("engine")) {
       const json& e = j.at("engine");
       b.engine_device = e.value("device", b.engine_device);

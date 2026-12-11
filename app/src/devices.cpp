@@ -60,8 +60,7 @@ bool Devices::retarget(const std::string& id, const std::string& alsa) {
     std::lock_guard<std::mutex> lk(m_);
     for (SinkDevice& f : fixed_)
       if (f.id == id) f.alsa = alsa;
-    for (unsigned s = 0; s < kMaxSinks && !out; ++s) {
-      if (!used_[s] || bound_[s].device.id != id) continue;
+    if (const int s = slot_locked(id); s >= 0) {
       bound_[s].device.alsa = alsa;
       d = bound_[s].device;
       out = outputs_[s].get();
@@ -76,9 +75,19 @@ bool Devices::retarget(const std::string& id, const std::string& alsa) {
 
 int Devices::slot_of(const std::string& id) const {
   std::lock_guard<std::mutex> lk(m_);
+  return slot_locked(id);
+}
+
+int Devices::slot_locked(const std::string& id) const {
   for (unsigned s = 0; s < kMaxSinks; ++s)
     if (used_[s] && bound_[s].device.id == id) return static_cast<int>(s);
   return -1;
+}
+
+const Devices::Input* Devices::input_locked(const std::string& id) const {
+  for (const Input& in : inputs_)
+    if (in.id == id) return &in;
+  return nullptr;
 }
 
 void Devices::start(const std::map<std::string, SinkConfig>& saved,
@@ -288,10 +297,9 @@ void Devices::scan() {
                                                         : std::optional<HwGainLevel>(it->second));
       }
       {
-        const DeviceHint* h = board_.hint(d.id);
         const auto it = input_sync_.find(d.id);
-        in.in->set_sync_delay(sync_frames_locked(h ? h->input_delay_ms : 0.0f,
-                                                 it == input_sync_.end() ? 0.0f : it->second));
+        in.in->set_sync_delay(
+            sync_frames(d.id, false, it == input_sync_.end() ? 0.0f : it->second));
       }
       for (unsigned c = 0; c < count; ++c) {
         column_used_[in.first + c] = true;
@@ -375,10 +383,7 @@ void Devices::bind_sink_locked(unsigned slot, const SinkDevice& d) {
   for (unsigned c = 0; c < kMaxSinkWidth; ++c) apply_output(cfg.outputs[c], sc.outputs[c]);
   const SinkStart start = sink_start(d, cfg);
   sc.layout.store(static_cast<uint8_t>(start.layout));
-  {
-    const DeviceHint* h = board_.hint(d.id);
-    sc.sync_delay_frames.store(sync_frames_locked(h ? h->output_delay_ms : 0.0f, cfg.sync_delay_ms));
-  }
+  sc.sync_delay_frames.store(sync_frames(d.id, true, cfg.sync_delay_ms));
 
   used_[slot] = true;
   bound_[slot] = {slot, d, true};
@@ -469,26 +474,6 @@ HwGainInfo Devices::sink_hw_gain(unsigned slot, bool* has_hw) const {
   return has ? sink_hw_[slot]->info() : HwGainInfo{};
 }
 
-HwGain* Devices::input_hw_locked(const std::string& id, bool* found) const {
-  for (const Input& in : inputs_) {
-    if (in.id != id) continue;
-    *found = true;
-    return in.hw.get();
-  }
-  *found = false;
-  return nullptr;
-}
-
-HwGain* Devices::sink_hw_locked(const std::string& id, bool* found) const {
-  for (unsigned s = 0; s < kMaxSinks; ++s) {
-    if (!used_[s] || bound_[s].device.id != id) continue;
-    *found = true;
-    return sink_hw_[s].get();
-  }
-  *found = false;
-  return nullptr;
-}
-
 Devices::HwSet Devices::hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err,
                                HwGainMove* moved) {
   if (!found) return HwSet::NoDevice;
@@ -508,16 +493,16 @@ Devices::HwSet Devices::hw_set(HwGain* hw, bool found, const HwGainRequest& r, s
 Devices::HwSet Devices::set_input_hw_gain(const std::string& id, const HwGainRequest& r,
                                           std::string* err) {
   bool found = false;
-  HwGain* hw;
+  HwGain* hw = nullptr;
   unsigned first = 0, columns = 0;
   {
     std::lock_guard<std::mutex> lk(m_);
-    hw = input_hw_locked(id, &found);
-    for (const Input& in : inputs_)
-      if (in.id == id) {
-        first = in.first;
-        columns = in.in->channels();
-      }
+    if (const Input* in = input_locked(id)) {
+      found = true;
+      hw = in->hw.get();
+      first = in->first;
+      columns = in->in->channels();
+    }
   }
   HwGainMove moved;
   const HwSet set = hw_set(hw, found, r, err, &moved);
@@ -528,10 +513,13 @@ Devices::HwSet Devices::set_input_hw_gain(const std::string& id, const HwGainReq
 Devices::HwSet Devices::set_sink_hw_gain(const std::string& id, const HwGainRequest& r,
                                          std::string* err) {
   bool found = false;
-  HwGain* hw;
+  HwGain* hw = nullptr;
   {
     std::lock_guard<std::mutex> lk(m_);
-    hw = sink_hw_locked(id, &found);
+    if (const int s = slot_locked(id); s >= 0) {
+      found = true;
+      hw = sink_hw_[s].get();
+    }
   }
   return hw_set(hw, found, r, err);
 }
@@ -545,32 +533,28 @@ std::map<std::string, HwGainLevel> Devices::input_hw_gain_configs() const {
   return out;
 }
 
-int32_t Devices::sync_frames_locked(float builtin_ms, float ms) const {
+int32_t Devices::sync_frames(const std::string& id, bool output, float ms) const {
+  const DeviceHint* h = board_.hint(id);
+  const float builtin_ms = h ? (output ? h->output_delay_ms : h->input_delay_ms) : 0.0f;
   return static_cast<int32_t>(std::lround((builtin_ms + ms) * engine_.rate() / 1000.0));
 }
 
 bool Devices::set_sink_sync_delay(const std::string& id, float ms) {
   std::lock_guard<std::mutex> lk(m_);
-  for (unsigned s = 0; s < kMaxSinks; ++s) {
-    if (!used_[s] || bound_[s].device.id != id) continue;
-    saved_[id].sync_delay_ms = ms;
-    const DeviceHint* h = board_.hint(id);
-    ctl_.sinks[s].sync_delay_frames.store(sync_frames_locked(h ? h->output_delay_ms : 0.0f, ms));
-    return true;
-  }
-  return false;
+  const int s = slot_locked(id);
+  if (s < 0) return false;
+  saved_[id].sync_delay_ms = ms;
+  ctl_.sinks[s].sync_delay_frames.store(sync_frames(id, true, ms));
+  return true;
 }
 
 bool Devices::set_input_sync_delay(const std::string& id, float ms) {
   std::lock_guard<std::mutex> lk(m_);
-  for (Input& in : inputs_) {
-    if (in.id != id) continue;
-    input_sync_[id] = ms;
-    const DeviceHint* h = board_.hint(id);
-    in.in->set_sync_delay(sync_frames_locked(h ? h->input_delay_ms : 0.0f, ms));
-    return true;
-  }
-  return false;
+  const Input* in = input_locked(id);
+  if (!in) return false;
+  input_sync_[id] = ms;
+  in->in->set_sync_delay(sync_frames(id, false, ms));
+  return true;
 }
 
 Devices::SyncDelay Devices::sink_sync_delay(const std::string& id) const {
@@ -579,15 +563,6 @@ Devices::SyncDelay Devices::sink_sync_delay(const std::string& id) const {
   const auto it = saved_.find(id);
   if (it != saved_.end()) d.ms = it->second.sync_delay_ms;
   if (const DeviceHint* h = board_.hint(id)) d.builtin = h->output_delay_ms;
-  return d;
-}
-
-Devices::SyncDelay Devices::input_sync_delay(const std::string& id) const {
-  std::lock_guard<std::mutex> lk(m_);
-  SyncDelay d;
-  const auto it = input_sync_.find(id);
-  if (it != input_sync_.end()) d.ms = it->second;
-  if (const DeviceHint* h = board_.hint(id)) d.builtin = h->input_delay_ms;
   return d;
 }
 

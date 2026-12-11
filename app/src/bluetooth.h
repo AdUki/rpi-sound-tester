@@ -5,7 +5,9 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -25,8 +27,9 @@ namespace st {
 bool bt_address_ok(const std::string& a);
 std::string bt_address_upper(const std::string& a);
 
-// BlueZ's object for a device on an adapter: /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF.
-std::string bt_device_path(const std::string& adapter_path, const std::string& address);
+// The address of BlueZ's object for a device, /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF, as
+// AA:BB:CC:DD:EE:FF; empty for a path that is not a device's.
+std::string bt_device_address(const std::string& path);
 
 // The bluez-alsa PCM that plays to, or captures from, one device; and back. An address of all
 // zeros, or a PCM name with none, means bluez-alsa's "most recently connected", reported as "".
@@ -148,6 +151,14 @@ struct BtRequest {
   unsigned expires_s = 0;
 };
 
+// The device the Bluetooth input records: who it is and what it sends.
+struct BtSource {
+  std::string address;
+  std::string name;
+  unsigned rate = 0;
+  unsigned channels = 0;
+};
+
 struct BtStatus {
   bool running = false;    // the manager was started at all
   bool available = false;  // BlueZ answers and has an adapter
@@ -204,9 +215,8 @@ class BtManager {
   bool answer(uint64_t id, bool accept, const std::string& value, std::string* err);
 
   // The device that most recently started streaming to this one, which is what the Bluetooth input
-  // records. False while none is.
-  bool capture_source(std::string* address, std::string* name, unsigned* rate,
-                      unsigned* channels) const;
+  // records. None while none is.
+  std::optional<BtSource> capture_source() const;
   // The device bluez-alsa's "most recently connected" playback PCM is, which is where an output
   // pointed at DEV=00:00:00:00:00:00 actually plays. Empty while none is.
   std::string latest_sink() const;
@@ -230,6 +240,10 @@ class BtManager {
 
  private:
   struct Pending;  // an agent request held open while the operator decides
+  struct SlotUnref {
+    void operator()(sd_bus_slot* s) const;
+  };
+  using SlotPtr = std::unique_ptr<sd_bus_slot, SlotUnref>;
   struct DevState {
     std::string busy;
     std::string error;
@@ -252,6 +266,8 @@ class BtManager {
   void expire_request(uint64_t now_ns);
   void clear_request(bool reply_rejected);
   void set_error(std::string e);
+  // True, with the reason in `err`, when the manager is not running: a web request's first check.
+  bool refuse_if_stopped(std::string* err) const;
 
   // Asynchronous Device1 methods; the reply lands in on_reply().
   void call_device(const std::string& path, const char* method, const char* busy,
@@ -297,14 +313,14 @@ class BtManager {
 
   // Bus thread only.
   sd_bus* bus_ = nullptr;
-  sd_bus_slot* agent_slot_ = nullptr;
-  sd_bus_slot* player_slot_ = nullptr;
+  SlotPtr agent_slot_;
+  SlotPtr player_slot_;
   LocalPlayer local_;
   BtPlayerInfo local_info_;
   bool player_registered_ = false;
   std::string player_error_;
   uint64_t local_published_ns_ = 0;
-  std::vector<sd_bus_slot*> match_slots_;
+  std::vector<SlotPtr> match_slots_;
   std::string bluez_owner_;  // BlueZ's unique name: the only caller the agent answers
   bool agent_registered_ = false;
   bool dirty_ = true;
@@ -326,7 +342,7 @@ class BtManager {
   std::map<std::string, std::string> started_here_;    // device path -> the PIN to offer
   // Position as BlueZ last reported it, and when that was seen: by player path.
   std::map<std::string, std::pair<uint32_t, uint64_t>> positions_;
-  Pending* pending_ = nullptr;
+  std::unique_ptr<Pending> pending_;
   uint64_t next_request_id_ = 1;
 };
 

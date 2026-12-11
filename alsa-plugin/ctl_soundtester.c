@@ -16,18 +16,8 @@
 
 #include <alsa/asoundlib.h>
 #include <alsa/control_external.h>
-#include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
-#include "net_proto.h"
 #include "plugin_common.h"
 
 #define ELEM_VOLUME 0
@@ -290,10 +280,7 @@ SND_CTL_PLUGIN_DEFINE_FUNC(soundtester) {
     }
   }
 
-  if (stream && strlen(stream) > ST_NET_MAX_STREAM_NAME) {
-    SNDERR("%s: name must be at most %u characters", T, ST_NET_MAX_STREAM_NAME);
-    return -EINVAL;
-  }
+  if ((err = st_cfg_check_name(stream, T)) < 0) return err;
 
   c = calloc(1, sizeof(*c));
   if (!c) return -ENOMEM;

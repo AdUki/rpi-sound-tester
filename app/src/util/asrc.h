@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include <samplerate.h>
 
 #include <cstddef>
@@ -55,7 +57,6 @@ class Asrc {
   // two machines' clocks together, and a converter that switched itself off at matched rates
   // would leave nothing to take up the drift between two crystals that are never quite equal.
   bool unity() const { return in_rate_ == out_rate_; }
-  double nominal_ratio() const { return nominal_; }
 
   void reset() {
     if (state_) src_reset(state_);
@@ -153,7 +154,7 @@ struct LeadFilter {
 inline double asrc_trim(double lead, double target, double rate, double tau_s, double max_dev) {
   const double err = target - lead;
   const double trim = 1.0 + err / (rate * tau_s);
-  return trim < 1.0 - max_dev ? 1.0 - max_dev : (trim > 1.0 + max_dev ? 1.0 + max_dev : trim);
+  return std::clamp(trim, 1.0 - max_dev, 1.0 + max_dev);
 }
 
 }  // namespace st

@@ -141,7 +141,6 @@ class SinkOutput {
   SinkOutput(const SinkOutput&) = delete;
   SinkOutput& operator=(const SinkOutput&) = delete;
 
-  unsigned slot() const { return slot_; }
   SinkControl& control() { return sctl_; }
   const SinkControl& control() const { return sctl_; }
   RingBuffer& ring() { return ring_; }
@@ -151,6 +150,9 @@ class SinkOutput {
   void start();
   void stop();
   bool running() const { return running_.load(); }
+  // The console's switch: the audio thread starts rendering the sink's channels before the
+  // sink's thread goes looking for them, and stops only after that thread is gone.
+  void set_enabled(bool on);
 
   // The device this slot plays on, and the rate its PCM is opened at. Takes effect on the next
   // open: a running output is restarted to pick it up.
@@ -158,7 +160,6 @@ class SinkOutput {
   void set_sample_rate(unsigned sample_rate);
   // Reopens the PCM if the output is running, to pick up a new layout.
   void restart();
-  SinkDevice device() const;
   unsigned sample_rate() const;
 
   SinkStatus status() const;
@@ -178,7 +179,6 @@ class SinkOutput {
   // Writes all of `frames` of pcm_buf_ from `from`, waiting for room. A negative ALSA error on
   // failure.
   long write_all(size_t from, size_t frames);
-  void sleep_ms(unsigned ms) const;
   void set_error(std::string msg);
 
   const unsigned slot_;

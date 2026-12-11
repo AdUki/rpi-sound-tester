@@ -2,12 +2,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace st {
 
 inline constexpr float kMinDb = -120.0f;
-inline constexpr double kTwoPi = 6.283185307179586476925286766559;
+inline constexpr double kPi = 3.14159265358979323846;
+inline constexpr double kTwoPi = 2 * kPi;
+
+// The smallest power of two >= n (1 for 0): ring and FFT sizes, so an index wraps with a mask.
+inline size_t next_pow2(size_t n) {
+  size_t p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
 
 inline float db_to_lin(float db) { return db <= -100.0f ? 0.0f : std::pow(10.0f, db / 20.0f); }
 

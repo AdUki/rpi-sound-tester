@@ -48,9 +48,10 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
   (`engine_core.cpp`): read 8 TDM slots → remap to 6 ADCs → `RingBuffer` (float32, ~87 s) → render
   outputs and sink channels via `route_output()` (`output_route.h`, the only routing function) →
   write.
-- **Devices** (`devices.cpp`, `alsa_devices.cpp`): scans ALSA every 2 s (`aplay -l`/`arecord -l`),
-  binds non-engine devices by id `<card id>,<dev>`: playback → one of 8 sink slots, capture →
-  device-input ring columns. Unplugged USB keeps slot, columns, routing.
+- **Devices** (`devices.cpp`, `alsa_devices.cpp`): enumerates ALSA's PCMs every 2 s (the
+  `snd_card_next` walk, what `aplay -l`/`arecord -l` list), binds non-engine devices by id
+  `<card id>,<dev>`: playback → one of 8 sink slots, capture → device-input ring columns.
+  Unplugged USB keeps slot, columns, routing.
   - **DeviceInput** (`device_input.cpp`, per capture device): each frame goes to the ring index it
     was captured at (engine position minus driver-held frames) in per-channel `NetTimeline`s,
     ASRC-trimmed; audio thread reads a capture delay behind, ≥ 150 ms + the denoiser's N while

@@ -207,13 +207,14 @@ class NetAudioServer {
   };
   MixRun mixer_run(const std::string& ip, uint16_t want, const std::string& stream = {}) const;
 
-  // Names a run claimed by a sender that lives in this process (the Bluetooth input), as a HELLO
-  // names a network one: `peer` is its address, `name` what it is called, `transport` what it came
-  // over. claim_channels() keys the run's stickiness on whatever it was given as `ip`.
   // What a run's audio is, for the console: the sample format ("S16_LE") and the encoding ("pcm").
   // The rate comes from the Feed.
   void describe_channels(unsigned base, unsigned count, const std::string& format,
                          const std::string& encoding);
+  // Names a run, for a HELLO and for a sender that lives in this process (the Bluetooth input):
+  // `peer` is its address, `name` what it is called, `transport` what it came over. Clears the
+  // run's timelines and mixer bypass. claim_channels() keys the run's stickiness on whatever it
+  // was given as `ip`.
   void label_channels(unsigned base, unsigned count, const std::string& peer,
                       const std::string& name, const std::string& transport);
 
@@ -244,7 +245,6 @@ class NetAudioServer {
     // A source that can tell a pause from jitter re-anchors on this rather than wait for the lead
     // filter to notice.
     bool behind() const;
-    unsigned src_rate() const { return src_rate_; }
 
    private:
     friend struct NetTestAccess;
@@ -278,7 +278,6 @@ class NetAudioServer {
   uint16_t port() const { return ctl_.net.port.load(); }
   bool listening() const { return listening_.load(); }
   std::string last_error() const;
-  unsigned connected_count() const;
 
   // How far ahead of the audio thread a packet must land: two blocks of the period the server was
   // built with. One would be the bare minimum; two keeps the writer clear of the reader even if the
@@ -326,7 +325,8 @@ class NetAudioServer {
     bool codec_init(const uint8_t* p, uint32_t len);
     bool audio(const uint8_t* p, uint32_t len);
     bool status();
-    void reject(uint32_t code);
+    // A HELLO_ACK saying `code`; ST_HELLO_OK also carries the run that was claimed.
+    bool send_ack(uint32_t code);
   };
 
   // `port_channel` is the channel implied by the port the sender chose, or -1 for the base port,
@@ -338,6 +338,8 @@ class NetAudioServer {
   void serve_ctl(int fd, const std::string& ip, uint16_t want, const std::string& stream);
   int ctl_channel_for(const std::string& ip, uint16_t want, const std::string& stream) const;
   void set_error(const std::string& e);
+  // The mixer bypass of a run's inputs.
+  void set_bypass(unsigned base, unsigned count, bool v);
 
   Control& ctl_;
   const double rate_;

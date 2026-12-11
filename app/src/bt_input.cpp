@@ -4,11 +4,13 @@
 #include <errno.h>
 #include <time.h>
 
+#include <optional>
 #include <vector>
 
 #include "bluetooth.h"
 #include "channel_layout.h"
 #include "net_audio.h"
+#include "pcm_format.h"
 #include "util/log.h"
 
 namespace st {
@@ -26,18 +28,9 @@ constexpr unsigned kRetryMs = 2000;
 // what a timeline write keeps clear (NetAudioServer's guard), and the radio's jitter needs more
 // than that on top.
 constexpr uint32_t kBtMinDelayFrames = 4 * kNetGuardPeriod;
-
-float s16_to_float(const uint8_t* p) {
-  const int16_t v = static_cast<int16_t>(p[0] | (p[1] << 8));
-  return static_cast<float>(v) / 32768.0f;
-}
-
-float s32_to_float(const uint8_t* p, bool s24) {
-  uint32_t u = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-               (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-  if (s24) u <<= 8;  // 24 valid bits in the low three bytes
-  return static_cast<float>(static_cast<int32_t>(u)) / 2147483648.0f;
-}
+// bluez-alsa offers exactly the codec's own format: 16-bit for SBC, wider for the high-resolution
+// codecs. Whichever it has, tried in this order.
+constexpr PcmFormat kBtFormats[] = {PcmFormat::S16_LE, PcmFormat::S24_LE, PcmFormat::S32_LE};
 
 }  // namespace
 
@@ -86,9 +79,8 @@ void BtInput::sleep_ms(unsigned ms) const {
 void BtInput::run() {
   LOG_INFO("bluetooth input: on");
   while (running_.load()) {
-    std::string address, name;
-    unsigned rate = 0, channels = 0;
-    if (!bt_.capture_source(&address, &name, &rate, &channels)) {
+    const std::optional<BtSource> src = bt_.capture_source();
+    if (!src) {
       {
         std::lock_guard<std::mutex> lk(m_);
         st_.state = "waiting";
@@ -101,7 +93,7 @@ void BtInput::run() {
       sleep_ms(250);
       continue;
     }
-    if (!record(address, name, rate, channels)) sleep_ms(kRetryMs);
+    if (!record(src->address, src->name, src->rate, src->channels)) sleep_ms(kRetryMs);
   }
   LOG_INFO("bluetooth input: off");
 }
@@ -137,17 +129,17 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
   if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0) return fail("hw_params_any", err);
   if ((err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0)
     return fail("set_access", err);
-  // bluez-alsa offers exactly the codec's own format: 16-bit for SBC, wider for the high-
-  // resolution codecs. Take whichever it has.
-  snd_pcm_format_t fmt = SND_PCM_FORMAT_UNKNOWN;
-  for (snd_pcm_format_t f : {SND_PCM_FORMAT_S16_LE, SND_PCM_FORMAT_S24_LE, SND_PCM_FORMAT_S32_LE}) {
-    if (snd_pcm_hw_params_test_format(pcm, hw, f) == 0) {
-      fmt = f;
+  std::optional<PcmFormat> found;
+  for (const PcmFormat f : kBtFormats) {
+    if (snd_pcm_hw_params_test_format(pcm, hw, pcm_alsa_format(f)) == 0) {
+      found = f;
       break;
     }
   }
-  if (fmt == SND_PCM_FORMAT_UNKNOWN) return fail("no 16, 24 or 32-bit format", -EINVAL);
-  if ((err = snd_pcm_hw_params_set_format(pcm, hw, fmt)) < 0) return fail("set_format", err);
+  if (!found) return fail("no 16, 24 or 32-bit format", -EINVAL);
+  const PcmFormat fmt = *found;
+  if ((err = snd_pcm_hw_params_set_format(pcm, hw, pcm_alsa_format(fmt))) < 0)
+    return fail("set_format", err);
   if ((err = snd_pcm_hw_params_set_channels(pcm, hw, channels)) < 0)
     return fail(std::to_string(channels) + " channels", err);
   unsigned dev_rate = rate ? rate : 48000;
@@ -168,7 +160,7 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
                 -EBUSY);
   }
   net_.label_channels(static_cast<unsigned>(base), channels, address, name, "bluetooth");
-  net_.describe_channels(static_cast<unsigned>(base), channels, snd_pcm_format_name(fmt), {});
+  net_.describe_channels(static_cast<unsigned>(base), channels, pcm_format_name(fmt), {});
 
   NetAudioServer::Feed feed(net_);
   feed.set_who("bluetooth: " + name);
@@ -184,7 +176,7 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
   }
 
   LOG_INFO("bluetooth input: {} ({}) at {} Hz, {} ch, {} -> input {}", name, address, dev_rate,
-           channels, snd_pcm_format_name(fmt), st::channels().net_base() + base);
+           channels, pcm_format_name(fmt), st::channels().net_base() + base);
   {
     std::lock_guard<std::mutex> lk(m_);
     st_.state = "waiting";
@@ -197,8 +189,7 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
     st_.frames = 0;
   }
 
-  const unsigned bytes = static_cast<unsigned>(snd_pcm_format_physical_width(fmt) / 8);
-  std::vector<uint8_t> raw(static_cast<size_t>(period) * channels * bytes);
+  std::vector<uint8_t> raw(static_cast<size_t>(period) * channels * pcm_format_bytes(fmt));
   std::vector<float> il(static_cast<size_t>(period) * channels);
   uint64_t last_check = mono_ns();
   uint64_t last_audio = 0;
@@ -209,11 +200,10 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
     const uint64_t now = mono_ns();
     if (now - last_check >= kSourceCheckNs) {
       last_check = now;
-      std::string a, n;
-      unsigned r = 0, c = 0;
-      if (!bt_.capture_source(&a, &n, &r, &c) || a != address) {
+      const std::optional<BtSource> src = bt_.capture_source();
+      if (!src || src->address != address) {
         LOG_INFO("bluetooth input: {} {}", name,
-                 a.empty() ? "stopped streaming" : "gave way to " + n);
+                 src && !src->address.empty() ? "gave way to " + src->name : "stopped streaming");
         break;
       }
     }
@@ -249,12 +239,7 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
       break;
     }
 
-    const size_t n = static_cast<size_t>(got) * channels;
-    for (size_t i = 0; i < n; ++i) {
-      const uint8_t* p = raw.data() + i * bytes;
-      il[i] = fmt == SND_PCM_FORMAT_S16_LE ? s16_to_float(p)
-                                           : s32_to_float(p, fmt == SND_PCM_FORMAT_S24_LE);
-    }
+    pcm_to_float(raw.data(), static_cast<size_t>(got) * channels, fmt, il.data());
 
     // The stream is placed the alignment delay ahead of playout. Below the guard a write must
     // keep, nothing it sends could ever land: say so once, rather than re-anchor every read.
@@ -295,9 +280,8 @@ bool BtInput::record(const std::string& address, const std::string& name, unsign
   // A device that vanished mid-read is not an error worth showing: it disconnected. A PCM that
   // failed while the device is still listed is, and it is retried after a pause.
   if (!pcm_ok && running_.load()) {
-    std::string a, n;
-    unsigned r = 0, c = 0;
-    if (bt_.capture_source(&a, &n, &r, &c) && a == address) {
+    const std::optional<BtSource> src = bt_.capture_source();
+    if (src && src->address == address) {
       set_state("error", "the capture PCM for " + name + " failed; retrying");
       return false;
     }

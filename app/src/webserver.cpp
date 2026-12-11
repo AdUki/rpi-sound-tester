@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -28,6 +27,7 @@
 #include "util/dsp.h"
 #include "util/log.h"
 #include "util/sysinfo.h"
+#include "util/strings.h"
 #include "util/wav.h"
 
 using json = nlohmann::json;
@@ -61,12 +61,13 @@ bool parse_index(const httplib::Request& req, const char* name, unsigned limit, 
   auto it = req.path_params.find(name);
   if (it == req.path_params.end()) return false;
   // Strictly a number: "xyz" must not read as 0 and act on the first channel.
-  char* end = nullptr;
-  const long v = std::strtol(it->second.c_str(), &end, 10);
-  if (it->second.empty() || *end || v < 0 || v >= static_cast<long>(limit)) return false;
-  *out = static_cast<unsigned>(v);
+  unsigned v = 0;
+  if (!parse_num(it->second, &v) || v >= limit) return false;
+  *out = v;
   return true;
 }
+
+constexpr const char* kNoSuchBtDevice = "no such device";
 
 // The scaffold every mutating JSON handler shares: parse the body, turn a parse/type error
 // into a 400, and answer {"ok":true} unless the handler already sent its own reply.
@@ -95,27 +96,34 @@ auto json_channel_route(const char* name, unsigned limit, std::string missing, F
   };
 }
 
+// json_route for the per-device Bluetooth routes: a malformed address is a 404 before the body
+// is looked at, so a typo reads as the unknown device it is.
+template <class Fn>
+auto json_bt_device_route(Fn fn) {
+  return [fn](const httplib::Request& req, httplib::Response& res) {
+    const auto it = req.path_params.find("addr");
+    if (it == req.path_params.end() || !bt_address_ok(it->second)) {
+      return send_error(res, 404, kNoSuchBtDevice);
+    }
+    json_route([fn, addr = it->second](const json& j, const httplib::Request& r,
+                                       httplib::Response& s) { fn(addr, j, r, s); })(req, res);
+  };
+}
+
+// A BtManager refusal: 404 for an unknown device, else `status`.
+void send_bt_error(httplib::Response& res, const std::string& err, int status) {
+  send_error(res, err == kNoSuchBtDevice ? 404 : status, err);
+}
+
 // A non-negative number, strictly: false for "abc", "-1" or "12x" rather than reading them as 0.
 // A fraction is truncated ("1200.5" is 1200), as before: the console's scope sends a fractional
 // start when zoomed. *out keeps its default when the param is absent.
 bool query_uint(const httplib::Request& req, const char* key, uint64_t* out) {
   if (!req.has_param(key)) return true;
   const std::string v = req.get_param_value(key);
-  const size_t digits = v.find_first_not_of("0123456789");
-  if (v.empty() || digits == 0) return false;
-  if (digits != std::string::npos &&
-      (v[digits] != '.' || v.find_first_not_of("0123456789", digits + 1) != std::string::npos))
-    return false;
-  errno = 0;
-  const uint64_t n = std::strtoull(v.c_str(), nullptr, 10);
-  if (errno == ERANGE) return false;
-  *out = n;
-  return true;
-}
-
-uint64_t query_u64(const httplib::Request& req, const char* key, uint64_t fallback) {
-  if (!req.has_param(key)) return fallback;
-  return std::strtoull(req.get_param_value(key).c_str(), nullptr, 10);
+  const size_t dot = v.find('.');
+  if (dot != std::string::npos && !all_digits(v.substr(dot + 1))) return false;
+  return parse_num(std::string_view(v).substr(0, dot), out);
 }
 
 // A listen stream's ?bitrate= override. When absent, every encode() call re-reads the live
@@ -125,12 +133,17 @@ struct BitrateOverride {
   int kbps = 0;
 };
 
-BitrateOverride query_bitrate(const httplib::Request& req) {
-  BitrateOverride b;
-  b.fixed = req.has_param("bitrate");
-  if (b.fixed) b.kbps = static_cast<int>(query_u64(req, "bitrate", 0));
-  return b;
+// False for a ?bitrate= that is not a whole number of kbps; one out of range is clamped later.
+bool query_bitrate(const httplib::Request& req, BitrateOverride* b) {
+  b->fixed = req.has_param("bitrate");
+  if (!b->fixed) return true;
+  unsigned kbps = 0;
+  if (!parse_num(req.get_param_value("bitrate"), &kbps)) return false;
+  b->kbps = static_cast<int>(std::min(kbps, 100000u));
+  return true;
 }
+
+constexpr const char* kBadBitrate = "bitrate must be a whole number of kbps";
 
 int effective_kbps(const BitrateOverride& b, const Control& ctl) {
   return b.fixed ? b.kbps : ctl.listen.bitrate_kbps.load();
@@ -155,6 +168,12 @@ json output_json(const OutputControl& oc, unsigned ch, const std::string& name) 
           {"name", name}};
 }
 
+// A float field of a PUT body, if present, clamped into [lo, hi] and stored.
+template <class A>
+void set_clamped(const json& j, const char* key, A& atomic, float lo, float hi) {
+  if (j.contains(key)) atomic.store(std::clamp(j[key].get<float>(), lo, hi));
+}
+
 // False, with the 400 already sent, when the body names a source that does not exist.
 bool apply_output_put(OutputControl& oc, const json& j, httplib::Response& res) {
   if (j.contains("source")) {
@@ -163,7 +182,12 @@ bool apply_output_put(OutputControl& oc, const json& j, httplib::Response& res) 
     uint8_t index = 0;
     if (type == "input") {
       const auto& iv = j["source"].at("index");
-      const int i = iv.is_string() ? std::atoi(iv.get<std::string>().c_str()) : iv.get<int>();
+      int i = -1;
+      if (iv.is_string()) {
+        if (!parse_num(iv.get<std::string>(), &i)) i = -1;
+      } else {
+        i = iv.get<int>();
+      }
       if (i < 0 || i >= static_cast<int>(channels().total())) {
         send_error(res, 400, "bad input index");
         return false;
@@ -184,25 +208,18 @@ bool apply_output_put(OutputControl& oc, const json& j, httplib::Response& res) 
     }
     oc.source.store(pack_source(t, index));
   }
-  if (j.contains("gain_db")) {
-    oc.gain_db.store(std::clamp(j["gain_db"].get<float>(), kLevelMinDb, kLevelMaxDb));
-  }
+  set_clamped(j, "gain_db", oc.gain_db, kLevelMinDb, kLevelMaxDb);
   if (j.contains("mute")) oc.mute.store(j["mute"].get<bool>());
   return true;
 }
 
-json rates_json(const std::vector<unsigned>& rates) {
-  json a = json::array();
-  for (unsigned r : rates) a.push_back(r);
-  return a;
-}
-
-// "32000, 44100 or 48000", for the 400 a bad sample_rate gets.
-std::string rates_text(const std::vector<unsigned>& rates) {
+// "32000, 44100 or 48000", for the 400 a bad sample_rate or layout gets.
+template <class T, class F>
+std::string join_or(const std::vector<T>& v, F to_str) {
   std::string t;
-  for (size_t i = 0; i < rates.size(); ++i) {
-    if (i) t += i + 1 == rates.size() ? " or " : ", ";
-    t += std::to_string(rates[i]);
+  for (size_t i = 0; i < v.size(); ++i) {
+    if (i) t += i + 1 == v.size() ? " or " : ", ";
+    t += to_str(v[i]);
   }
   return t;
 }
@@ -213,15 +230,6 @@ json layouts_json(const std::vector<SinkLayout>& layouts) {
   return a;
 }
 
-std::string layouts_text(const std::vector<SinkLayout>& layouts) {
-  std::string t;
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    if (i) t += i + 1 == layouts.size() ? " or " : ", ";
-    t += sink_layout_name(layouts[i]);
-  }
-  return t;
-}
-
 // What a sink is, and how it is doing.
 json sink_status_json(const Devices::Sink& k, const SinkStatus& h) {
   return {{"id", k.device.id},
@@ -230,7 +238,7 @@ json sink_status_json(const Devices::Sink& k, const SinkStatus& h) {
           {"usb", k.device.usb},
           {"present", k.present},
           {"layouts", layouts_json(k.device.layouts)},
-          {"rates", rates_json(k.device.rates)},
+          {"rates", k.device.rates},
           {"enabled", h.enabled},
           {"open", h.open},
           {"playing", h.playing},
@@ -540,6 +548,8 @@ json tone_json(const ToneMetrics& t) {
               {"reason", reason ? json(reason) : json(nullptr)}};
 }
 
+}  // namespace
+
 // One request's view of the inputs: what /api/state inputs[] and the genie replies call each one,
 // from one copy of the names, the device sources and the NET status, so a reply agrees with itself.
 struct InputInfo {
@@ -592,6 +602,8 @@ struct InputInfo {
   }
 };
 
+namespace {
+
 // The shared genie input selector from a query: ch (comma list or repeated), device, stream,
 // stream_index, kind. False, with the 400 already sent, on a malformed one.
 bool parse_selector(const httplib::Request& req, InputSelector* sel, httplib::Response& res) {
@@ -620,13 +632,12 @@ bool parse_selector(const httplib::Request& req, InputSelector* sel, httplib::Re
   }
   if (req.has_param("stream_index")) {
     const std::string v = req.get_param_value("stream_index");
-    char* end = nullptr;
-    const long n = std::strtol(v.c_str(), &end, 10);
-    if (v.empty() || *end || n < 1 || n > static_cast<long>(kMaxInputs)) {
+    unsigned n = 0;
+    if (!parse_num(v, &n) || n < 1 || n > kMaxInputs) {
       send_error(res, 400, "stream_index must be 1.." + std::to_string(kMaxInputs));
       return false;
     }
-    sel->stream_index = static_cast<unsigned>(n);
+    sel->stream_index = n;
   }
   if (req.has_param("kind")) {
     InputKind k;
@@ -639,23 +650,52 @@ bool parse_selector(const httplib::Request& req, InputSelector* sel, httplib::Re
   return true;
 }
 
+// Where a sender not connected now was last seen.
+json last_seen_json(const std::vector<LastSeen>& seen) {
+  json a = json::array();
+  for (const LastSeen& l : seen) {
+    a.push_back({{"input", l.input},
+                 {"channel", l.channel},
+                 {"last_device", l.last_device},
+                 {"last_stream", l.last_stream},
+                 {"state", l.state}});
+  }
+  return a;
+}
+
+constexpr const char* kNoInputsMatch = "the selector matches no inputs on this board";
+
+// The fields every cross-correlation reply carries; lag_m at the speed of sound.
+json xcorr_json(const XcorrResult& r) {
+  return {{"lag_samples", r.lag_samples},
+          {"lag_ms", r.lag_ms},
+          {"lag_m", r.lag_ms * kSpeedOfSound / 1000.0},
+          {"confidence", r.confidence},
+          {"peak", r.peak}};
+}
+
 // A failed resolution: 400 for a contradictory selector, 404 when no connected sender matches,
 // with the channels it was last seen on.
 void send_selection_error(httplib::Response& res, const InputSelection& s) {
   json j{{"error", s.error}};
   if (s.status == 404) {
     j["matched"] = 0;
-    json seen = json::array();
-    for (const LastSeen& l : s.last_seen) {
-      seen.push_back({{"input", l.input},
-                      {"channel", l.channel},
-                      {"last_device", l.last_device},
-                      {"last_stream", l.last_stream},
-                      {"state", l.state}});
-    }
-    j["last_seen"] = seen;
+    j["last_seen"] = last_seen_json(s.last_seen);
   }
   send_json(res, j, s.status);
+}
+
+// Replies for a selection that failed or picked nothing; true if it did.
+bool reply_unresolved(httplib::Response& res, const InputSelection& pick) {
+  if (!pick.ok()) {
+    send_selection_error(res, pick);
+    return true;
+  }
+  if (pick.inputs.empty()) {
+    send_error(res, 400, kNoInputsMatch);
+    return true;
+  }
+  return false;
 }
 
 // What a selector resolved to, echoed in the reply so a caller sees where the sender is now.
@@ -679,32 +719,22 @@ json resolved_json(const InputSelector& sel, const InputSelection& s) {
   return j;
 }
 
-// A finite number, strictly: unlike query_f64, "abc" or "-60dB" is an error, not 0. *out keeps
+// A finite number, strictly: "abc" or "-60dB" is an error, not 0. *out keeps
 // its default when the param is absent.
 bool query_number(const httplib::Request& req, const char* key, double* out) {
   if (!req.has_param(key)) return true;
-  const std::string v = req.get_param_value(key);
-  char* end = nullptr;
-  const double d = std::strtod(v.c_str(), &end);
-  if (v.empty() || *end || !std::isfinite(d)) return false;
-  *out = d;
-  return true;
+  return parse_num(req.get_param_value(key), out);
 }
 
 // A comma list of doubles (expect_hz=1000,1500). False on an empty item or a non-number.
 bool parse_f64_list(const std::string& v, std::vector<double>* out) {
   out->clear();
-  size_t pos = 0;
-  while (true) {
-    const size_t comma = v.find(',', pos);
-    const std::string item = v.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
-    char* end = nullptr;
-    const double d = std::strtod(item.c_str(), &end);
-    if (item.empty() || *end || !std::isfinite(d)) return false;
+  for (const std::string& item : split(v, ',')) {
+    double d = 0.0;
+    if (!parse_num(item, &d)) return false;
     out->push_back(d);
-    if (comma == std::string::npos) return true;
-    pos = comma + 1;
   }
+  return true;
 }
 
 int64_t unix_ms_now() {
@@ -833,7 +863,71 @@ WebServer::WebServer(Deps deps, WebOptions opt) : d_(deps), opt_(std::move(opt))
 
 WebServer::~WebServer() { stop(); }
 
+// One copy of everything a reply names an input by, taken once per request.
+InputInfo WebServer::input_info() {
+  InputInfo info;
+  {
+    std::lock_guard<std::mutex> lk(config_m_);
+    info.names = d_.config.input_names;
+  }
+  info.sources = d_.devices.sources();
+  info.net = d_.net.status();
+  for (unsigned c = 0; c < kMaxInputs; ++c) info.denoise[c] = d_.ctl.inputs[c].denoise.load();
+  return info;
+}
+
+// GET /api/state inputs[], which GET /api/inputs also answers on its own.
+json WebServer::inputs_json(const InputInfo& info, const AnalysisSnapshot& as) {
+  const ChannelLayout& layout = info.layout;
+  // A device input's columns are shown once a device is on them, and stay, like a network
+  // channel's: audio it captured before it was unplugged is still in the ring.
+  auto input_active = [&](unsigned i) {
+    if (layout.is_net(i)) return d_.net.channel_in_use(i - layout.net_base());
+    if (!layout.is_device(i)) return true;
+    for (const Devices::Source& s : info.sources)
+      if (i >= s.first && i < s.first + s.channels) return true;
+    return false;
+  };
+  json ins = json::array();
+  for (unsigned i = 0; i < layout.total(); ++i) {
+    const NetChannelStatus* n = info.net_status(i);
+    ins.push_back({{"ch", i},
+                   {"name", info.name(i)},
+                   {"net", n ? net_link_json(*n, info.configured_name(i)) : json(nullptr)},
+                   {"kind", info.kind(i)},
+                   {"label", info.label(i)},
+                   {"active", input_active(i)},
+                   {"gain_db", d_.ctl.inputs[i].gain_db.load()},
+                   {"mute", d_.ctl.inputs[i].mute.load()},
+                   {"denoise", denoise_name(denoise_level(d_.ctl.inputs[i].denoise.load()))},
+                   {"mains_hz", denoise_mains_hz(d_.ctl.inputs[i].denoise.load())},
+                   // The sender on this channel asked for its stream to be left alone: gain and
+                   // mute are ignored here and in alsamixer until it disconnects.
+                   {"bypass", d_.ctl.inputs[i].bypass.load()},
+                   {"gain_min_db", layout.gain_min_db(i)},
+                   {"gain_max_db", layout.gain_max_db(i)},
+                   {"rms_db", as.meters[i].rms_db},
+                   {"peak_db", as.meters[i].peak_db},
+                   {"tone", tone_json(as.tone[i])}});
+  }
+  return ins;
+}
+
 void WebServer::install_routes() {
+  install_static_routes();
+  install_state_routes();
+  install_io_routes();
+  install_sink_routes();
+  install_bluetooth_routes();
+  install_generator_routes();
+  install_net_routes();
+  install_capture_routes();
+  install_genie_routes();
+  install_system_routes();
+  install_stream_routes();
+}
+
+void WebServer::install_static_routes() {
   httplib::Server& svr = *svr_;
 
   svr.set_mount_point("/", opt_.www_dir);
@@ -866,65 +960,17 @@ void WebServer::install_routes() {
   };
   svr.Get("/api", api_index);
   svr.Get("/api/", api_index);
+}
 
-  // One copy of everything a reply names an input by, taken once per request.
-  auto input_info = [this] {
-    InputInfo info;
-    {
-      std::lock_guard<std::mutex> lk(config_m_);
-      info.names = d_.config.input_names;
-    }
-    info.sources = d_.devices.sources();
-    info.net = d_.net.status();
-    for (unsigned c = 0; c < kMaxInputs; ++c) info.denoise[c] = d_.ctl.inputs[c].denoise.load();
-    return info;
-  };
+void WebServer::install_state_routes() {
+  httplib::Server& svr = *svr_;
 
-  // GET /api/state inputs[], which GET /api/inputs also answers on its own.
-  auto inputs_json = [this](const InputInfo& info, const AnalysisSnapshot& as) {
-    const ChannelLayout& layout = info.layout;
-    // A device input's columns are shown once a device is on them, and stay, like a network
-    // channel's: audio it captured before it was unplugged is still in the ring.
-    auto input_active = [&](unsigned i) {
-      if (layout.is_net(i)) return d_.net.channel_in_use(i - layout.net_base());
-      if (!layout.is_device(i)) return true;
-      for (const Devices::Source& s : info.sources)
-        if (i >= s.first && i < s.first + s.channels) return true;
-      return false;
-    };
-    json ins = json::array();
-    for (unsigned i = 0; i < layout.total(); ++i) {
-      const NetChannelStatus* n = info.net_status(i);
-      ins.push_back({{"ch", i},
-                     {"name", info.name(i)},
-                     {"net", n ? net_link_json(*n, info.configured_name(i)) : json(nullptr)},
-                     {"kind", info.kind(i)},
-                     {"label", info.label(i)},
-                     {"active", input_active(i)},
-                     {"gain_db", d_.ctl.inputs[i].gain_db.load()},
-                     {"mute", d_.ctl.inputs[i].mute.load()},
-                     {"denoise", denoise_name(denoise_level(d_.ctl.inputs[i].denoise.load()))},
-                     {"mains_hz", denoise_mains_hz(d_.ctl.inputs[i].denoise.load())},
-                     // The sender on this channel asked for its stream to be left alone: gain and
-                     // mute are ignored here and in alsamixer until it disconnects.
-                     {"bypass", d_.ctl.inputs[i].bypass.load()},
-                     {"gain_min_db", layout.gain_min_db(i)},
-                     {"gain_max_db", layout.gain_max_db(i)},
-                     {"rms_db", as.meters[i].rms_db},
-                     {"peak_db", as.meters[i].peak_db},
-                     {"tone", tone_json(as.tone[i])}});
-    }
-    return ins;
-  };
-
-  svr.Get("/api/inputs", [this, input_info, inputs_json](const httplib::Request&,
-                                                         httplib::Response& res) {
+  svr.Get("/api/inputs", [this](const httplib::Request&, httplib::Response& res) {
     const InputInfo info = input_info();
     send_json(res, inputs_json(info, d_.analysis.snapshot()));
   });
 
-  svr.Get("/api/state", [this, input_info, inputs_json](const httplib::Request&,
-                                                       httplib::Response& res) {
+  svr.Get("/api/state", [this](const httplib::Request&, httplib::Response& res) {
     const int64_t unix_ms = unix_ms_now();
     const EngineStats es = d_.engine.stats();
     const AnalysisSnapshot as = d_.analysis.snapshot();
@@ -1086,8 +1132,7 @@ void WebServer::install_routes() {
     InputSelector sel;
     if (!parse_selector(req, &sel, res)) return;
     const InputSelection pick = resolve_inputs(sel, channels(), d_.net.status());
-    if (!pick.ok()) return send_selection_error(res, pick);
-    if (pick.inputs.empty()) return send_error(res, 400, "the selector matches no inputs on this board");
+    if (reply_unresolved(res, pick)) return;
     const AnalysisSnapshot s = d_.analysis.snapshot();
     json chans = json::array();
     for (const unsigned c : pick.inputs) {
@@ -1097,6 +1142,10 @@ void WebServer::install_routes() {
                         {"bins_hz", d_.analysis.bin_hz()},
                         {"channels", chans}});
   });
+}
+
+void WebServer::install_io_routes() {
+  httplib::Server& svr = *svr_;
 
   svr.Put("/api/inputs/:ch", json_channel_route("ch", channels().total(), "no such input",
       [this](unsigned ch, const json& j, const httplib::Request&, httplib::Response& res) {
@@ -1119,10 +1168,8 @@ void WebServer::install_routes() {
         return send_error(res, channels().is_net(ch) ? 400 : 409, why);
       d_.ctl.inputs[ch].denoise.store(pack_denoise(d, hz));
     }
-    if (j.contains("gain_db")) {
-      d_.ctl.inputs[ch].gain_db.store(
-          std::clamp(j["gain_db"].get<float>(), channels().gain_min_db(ch), channels().gain_max_db(ch)));
-    }
+    set_clamped(j, "gain_db", d_.ctl.inputs[ch].gain_db, channels().gain_min_db(ch),
+                channels().gain_max_db(ch));
     if (j.contains("mute")) d_.ctl.inputs[ch].mute.store(j["mute"].get<bool>());
   }));
 
@@ -1178,23 +1225,28 @@ void WebServer::install_routes() {
     d_.ctl.outputs[ch].identify_until.store(d_.ring.counter() + d_.engine.identify_frames());
     send_json(res, json{{"ok", true}});
   });
+}
 
-  // ---- Sinks: every playback device other than the engine card ------------------------------
-  //
-  // Every channel routes exactly like the engine card's outputs — same sources, same clamps, same
-  // Identify — and plays at the same n. Only the link itself (on/off, rate, layout) is configured
-  // here. A sink is named by its device id ("b1,0", "Device,0"); GET /api/state lists them.
-  auto find_sink = [this](const httplib::Request& req, Devices::Sink* out) {
-    const auto it = req.path_params.find("id");
-    if (it == req.path_params.end()) return false;
-    for (const Devices::Sink& k : d_.devices.sinks()) {
-      if (k.device.id == it->second) {
-        *out = k;
-        return true;
-      }
+// ---- Sinks: every playback device other than the engine card ------------------------------
+//
+// Every channel routes exactly like the engine card's outputs — same sources, same clamps, same
+// Identify — and plays at the same n. Only the link itself (on/off, rate, layout) is configured
+// here. A sink is named by its device id ("b1,0", "Device,0"); GET /api/state lists them.
+bool WebServer::find_sink(const httplib::Request& req, Devices::Sink* out) {
+  const auto it = req.path_params.find("id");
+  if (it == req.path_params.end()) return false;
+  for (const Devices::Sink& k : d_.devices.sinks()) {
+    if (k.device.id == it->second) {
+      *out = k;
+      return true;
     }
-    return false;
-  };
+  }
+  return false;
+}
+
+void WebServer::install_sink_routes() {
+  httplib::Server& svr = *svr_;
+
   const std::string no_sink = "no such sink";
 
   svr.Get("/api/sinks", [this](const httplib::Request&, httplib::Response& res) {
@@ -1203,8 +1255,8 @@ void WebServer::install_routes() {
     send_json(res, a);
   });
 
-  svr.Get("/api/sinks/:id", [this, find_sink, no_sink](const httplib::Request& req,
-                                                       httplib::Response& res) {
+  svr.Get("/api/sinks/:id", [this, no_sink](const httplib::Request& req,
+                                            httplib::Response& res) {
     Devices::Sink k;
     if (!find_sink(req, &k)) return send_error(res, 404, no_sink);
     send_json(res, sink_json(d_.devices, k));
@@ -1213,8 +1265,8 @@ void WebServer::install_routes() {
   // Body: {"enabled": bool, "sample_rate": 48000, "layout": "5.1", "hw_control": "Speaker",
   // "hw_gain": -10}. A new rate or layout restarts the sink's thread; the engine is not touched
   // either way.
-  svr.Put("/api/sinks/:id", [this, find_sink, no_sink](const httplib::Request& req,
-                                                       httplib::Response& res) {
+  svr.Put("/api/sinks/:id", [this, no_sink](const httplib::Request& req,
+                                            httplib::Response& res) {
     Devices::Sink k;
     if (!find_sink(req, &k)) return send_error(res, 404, no_sink);
     json_route([this, k, no_sink](const json& j, const httplib::Request&, httplib::Response& res) {
@@ -1244,11 +1296,11 @@ void WebServer::install_routes() {
       if (j.contains("sample_rate")) {
         sample_rate = j["sample_rate"].get<unsigned>();
         if (!dev.offers_rate(sample_rate))
-          return send_error(res, 400, "sample_rate must be " + rates_text(dev.rates));
+          return send_error(res, 400, "sample_rate must be " + join_or(dev.rates, [](unsigned r) { return std::to_string(r); }));
       }
       if (j.contains("layout")) {
         if (!parse_sink_layout(j["layout"].get<std::string>(), &layout) || !dev.offers(layout))
-          return send_error(res, 400, "layout must be " + layouts_text(dev.layouts));
+          return send_error(res, 400, "layout must be " + join_or(dev.layouts, sink_layout_name));
       }
       if (!surround_rate_ok(layout, sample_rate)) {
         return send_error(res, 400, std::string(sink_layout_name(layout)) +
@@ -1272,18 +1324,7 @@ void WebServer::install_routes() {
       } else if (layout != layout_was) {
         out.restart();
       }
-      if (j.contains("enabled")) {
-        const bool on = j["enabled"].get<bool>();
-        // The audio thread starts rendering the channels before the sink's thread goes looking
-        // for them, and stops only after that thread is gone.
-        if (on) {
-          sc.enabled.store(true);
-          out.start();
-        } else {
-          out.stop();
-          sc.enabled.store(false);
-        }
-      }
+      if (j.contains("enabled")) out.set_enabled(j["enabled"].get<bool>());
       send_json(res, sink_json(d_.devices, k));
     })(req, res);
   });
@@ -1291,8 +1332,8 @@ void WebServer::install_routes() {
   // Indexed by channel: an HDMI sink's speakers are 0 L, 1 R, 2 C, 3 LFE, 4 Ls, 5 Rs, 6 Lb, 7 Rb;
   // any other device's channels are its own. Any of them takes a route, played or not, so a layout
   // can be set up before it is switched on.
-  svr.Put("/api/sinks/:id/:ch", [this, find_sink, no_sink](const httplib::Request& req,
-                                                           httplib::Response& res) {
+  svr.Put("/api/sinks/:id/:ch", [this, no_sink](const httplib::Request& req,
+                                                httplib::Response& res) {
     Devices::Sink k;
     if (!find_sink(req, &k)) return send_error(res, 404, no_sink);
     SinkControl& sc = d_.devices.output(k.slot).control();
@@ -1302,8 +1343,8 @@ void WebServer::install_routes() {
     })(req, res);
   });
 
-  svr.Post("/api/sinks/:id/:ch/identify", [this, find_sink, no_sink](const httplib::Request& req,
-                                                                     httplib::Response& res) {
+  svr.Post("/api/sinks/:id/:ch/identify", [this, no_sink](const httplib::Request& req,
+                                                          httplib::Response& res) {
     Devices::Sink k;
     if (!find_sink(req, &k)) return send_error(res, 404, no_sink);
     unsigned ch = 0;
@@ -1353,46 +1394,77 @@ void WebServer::install_routes() {
       if (s.id == id) return send_json(res, source_json(s));
     send_json(res, json{{"id", id}, {"sync_delay_ms", ms}});
   }));
+}
 
-  // ---- Bluetooth: the adapter, pairing, and the input ----------------------------------------
-  //
-  // The output is the sink kBtSinkId, routed through /api/sinks like any other. Everything here
-  // returns at once: the manager's own thread does the D-Bus work, and anything slow (a pairing can
-  // wait a minute for someone to tap their phone) reports its outcome on the device in the next GET.
-  auto bt_state = [this] {
-    const BtStatus b = d_.bt.status();
-    json devices = json::array();
-    for (const BtDeviceInfo& d : b.devices) devices.push_back(bt_device_json(d));
-    return json{{"available", b.available},
-                {"error", b.error},
-                {"audio", b.audio},
-                {"adapter",
-                 {{"address", b.adapter.address},
-                  {"name", b.adapter.name},
-                  {"powered", b.adapter.powered},
-                  {"discoverable", b.adapter.discoverable},
-                  {"discoverable_timeout_s", b.adapter.discoverable_timeout_s},
-                  {"pairable", b.adapter.pairable},
-                  {"discovering", b.adapter.discovering}}},
-                {"settings",
-                 {{"enabled", b.settings.enabled},
-                  {"name", b.settings.name},
-                  {"pairable", b.settings.pairable},
-                  {"discoverable_timeout_s", b.settings.discoverable_timeout_s}}},
-                {"devices", devices},
-                {"request", bt_request_json(b)},
-                {"input", bt_input_json(d_.bt_in.status())},
-                {"output", bt_output_json(d_.devices, d_.bt)}};
+// ---- Bluetooth: the adapter, pairing, and the input ----------------------------------------
+//
+// The output is the sink kBtSinkId, routed through /api/sinks like any other. Everything here
+// returns at once: the manager's own thread does the D-Bus work, and anything slow (a pairing can
+// wait a minute for someone to tap their phone) reports its outcome on the device in the next GET.
+json WebServer::bt_state() {
+  const BtStatus b = d_.bt.status();
+  json devices = json::array();
+  for (const BtDeviceInfo& d : b.devices) devices.push_back(bt_device_json(d));
+  return json{{"available", b.available},
+              {"error", b.error},
+              {"audio", b.audio},
+              {"adapter",
+               {{"address", b.adapter.address},
+                {"name", b.adapter.name},
+                {"powered", b.adapter.powered},
+                {"discoverable", b.adapter.discoverable},
+                {"discoverable_timeout_s", b.adapter.discoverable_timeout_s},
+                {"pairable", b.adapter.pairable},
+                {"discovering", b.adapter.discovering}}},
+              {"settings",
+               {{"enabled", b.settings.enabled},
+                {"name", b.settings.name},
+                {"pairable", b.settings.pairable},
+                {"discoverable_timeout_s", b.settings.discoverable_timeout_s}}},
+              {"devices", devices},
+              {"request", bt_request_json(b)},
+              {"input", bt_input_json(d_.bt_in.status())},
+              {"output", bt_output_json(d_.devices, d_.bt)}};
+}
+
+// Pair, connect, disconnect, forget and trust, by address. A 404 for an address that is not
+// well-formed or not known, so a typo reads as what it is.
+std::function<void(const httplib::Request&, httplib::Response&)> WebServer::bt_device_route(
+    BtManager::Action action) {
+  return [this, action](const httplib::Request& req, httplib::Response& res) {
+    const auto it = req.path_params.find("addr");
+    if (it == req.path_params.end() || !bt_address_ok(it->second)) {
+      return send_error(res, 404, kNoSuchBtDevice);
+    }
+    std::string pin;
+    if (action == BtManager::Action::Pair && !req.body.empty()) {
+      try {
+        const json j = json::parse(req.body);
+        pin = j.value("pin", std::string{});
+      } catch (const std::exception& e) {
+        return send_error(res, 400, e.what());
+      }
+      if (pin.size() > 16) return send_error(res, 400, "a PIN is at most 16 characters");
+    }
+    std::string err;
+    if (!d_.bt.device_action(it->second, action, pin, &err)) {
+      return send_bt_error(res, err, 503);
+    }
+    send_ok(res);
   };
+}
 
-  svr.Get("/api/bluetooth", [bt_state](const httplib::Request&, httplib::Response& res) {
+void WebServer::install_bluetooth_routes() {
+  httplib::Server& svr = *svr_;
+
+  svr.Get("/api/bluetooth", [this](const httplib::Request&, httplib::Response& res) {
     send_json(res, bt_state());
   });
 
   // Body: {"enabled", "name", "pairable", "discoverable", "discoverable_timeout_s"}, every field
   // optional. All but `discoverable` are settings a save keeps.
-  svr.Put("/api/bluetooth", json_route([this, bt_state](const json& j, const httplib::Request&,
-                                                        httplib::Response& res) {
+  svr.Put("/api/bluetooth", json_route([this](const json& j, const httplib::Request&,
+                                              httplib::Response& res) {
     BtSettings s = d_.bt.settings();
     // Every field is read before anything is applied, so a rejected body changes nothing.
     const bool set_disc = j.contains("discoverable");
@@ -1425,69 +1497,29 @@ void WebServer::install_routes() {
                                                     httplib::Response&) {
     d_.bt.scan(j.at("on").get<bool>());
   }));
-
-  // Pair, connect, disconnect, forget and trust, by address. A 404 for an address that is not
-  // well-formed or not known, so a typo reads as what it is.
-  auto bt_device_route = [this](BtManager::Action action) {
-    return [this, action](const httplib::Request& req, httplib::Response& res) {
-      const auto it = req.path_params.find("addr");
-      if (it == req.path_params.end() || !bt_address_ok(it->second)) {
-        return send_error(res, 404, "no such device");
-      }
-      std::string pin;
-      if (action == BtManager::Action::Pair && !req.body.empty()) {
-        try {
-          const json j = json::parse(req.body);
-          pin = j.value("pin", std::string{});
-        } catch (const std::exception& e) {
-          return send_error(res, 400, e.what());
-        }
-        if (pin.size() > 16) return send_error(res, 400, "a PIN is at most 16 characters");
-      }
-      std::string err;
-      if (!d_.bt.device_action(it->second, action, pin, &err)) {
-        return send_error(res, err == "no such device" ? 404 : 503, err);
-      }
-      send_ok(res);
-    };
-  };
   svr.Post("/api/bluetooth/devices/:addr/pair", bt_device_route(BtManager::Action::Pair));
   svr.Post("/api/bluetooth/devices/:addr/connect", bt_device_route(BtManager::Action::Connect));
   svr.Post("/api/bluetooth/devices/:addr/disconnect",
            bt_device_route(BtManager::Action::Disconnect));
   svr.Delete("/api/bluetooth/devices/:addr", bt_device_route(BtManager::Action::Remove));
 
-  svr.Put("/api/bluetooth/devices/:addr", [this](const httplib::Request& req,
-                                                 httplib::Response& res) {
-    const auto it = req.path_params.find("addr");
-    if (it == req.path_params.end() || !bt_address_ok(it->second)) {
-      return send_error(res, 404, "no such device");
+  svr.Put("/api/bluetooth/devices/:addr", json_bt_device_route([this](
+      const std::string& addr, const json& j, const httplib::Request&, httplib::Response& r) {
+    std::string err;
+    if (j.contains("volume") && !d_.bt.set_volume(addr, j["volume"].get<int>(), &err)) {
+      send_bt_error(r, err, 409);
     }
-    json_route([this, addr = it->second](const json& j, const httplib::Request&,
-                                         httplib::Response& r) {
-      std::string err;
-      if (j.contains("volume") && !d_.bt.set_volume(addr, j["volume"].get<int>(), &err)) {
-        send_error(r, err == "no such device" ? 404 : 409, err);
-      }
-    })(req, res);
-  });
+  }));
 
   // Body: {"command": "play" | "pause" | "stop" | "next" | "previous"}, to the device's AVRCP
   // media player: the remote control for a phone that is playing to this one.
-  svr.Post("/api/bluetooth/devices/:addr/player", [this](const httplib::Request& req,
-                                                         httplib::Response& res) {
-    const auto it = req.path_params.find("addr");
-    if (it == req.path_params.end() || !bt_address_ok(it->second)) {
-      return send_error(res, 404, "no such device");
+  svr.Post("/api/bluetooth/devices/:addr/player", json_bt_device_route([this](
+      const std::string& addr, const json& j, const httplib::Request&, httplib::Response& r) {
+    std::string err;
+    if (!d_.bt.player_command(addr, j.at("command").get<std::string>(), &err)) {
+      send_bt_error(r, err, 409);
     }
-    json_route([this, addr = it->second](const json& j, const httplib::Request&,
-                                         httplib::Response& r) {
-      std::string err;
-      if (!d_.bt.player_command(addr, j.at("command").get<std::string>(), &err)) {
-        send_error(r, err == "no such device" ? 404 : 409, err);
-      }
-    })(req, res);
-  });
+  }));
 
   // Body: {"id": N, "accept": bool} plus "pin" or "passkey" for those kinds of request.
   svr.Post("/api/bluetooth/request", json_route([this](const json& j, const httplib::Request&,
@@ -1525,15 +1557,7 @@ void WebServer::install_routes() {
       d_.config.bluetooth.output_device = device;
     }
     if (j.contains("enabled")) {
-      SinkOutput& out = d_.devices.output(static_cast<unsigned>(slot));
-      // As PUT /api/sinks/{id}: rendering starts before the sink's thread, and stops after it.
-      if (j["enabled"].get<bool>()) {
-        out.control().enabled.store(true);
-        out.start();
-      } else {
-        out.stop();
-        out.control().enabled.store(false);
-      }
+      d_.devices.output(static_cast<unsigned>(slot)).set_enabled(j["enabled"].get<bool>());
     }
     send_json(res, bt_output_json(d_.devices, d_.bt));
   }));
@@ -1560,15 +1584,15 @@ void WebServer::install_routes() {
     }
     send_json(res, bt_input_json(d_.bt_in.status()));
   }));
+}
+
+void WebServer::install_generator_routes() {
+  httplib::Server& svr = *svr_;
 
   svr.Put("/api/generators/sine", json_route([this](const json& j, const httplib::Request&,
                                                     httplib::Response&) {
-    if (j.contains("freq_hz")) {
-      d_.ctl.sine.freq_hz.store(std::clamp(j["freq_hz"].get<float>(), kSineFreqMinHz, kSineFreqMaxHz));
-    }
-    if (j.contains("level_db")) {
-      d_.ctl.sine.level_db.store(std::clamp(j["level_db"].get<float>(), kLevelMinDb, kLevelMaxDb));
-    }
+    set_clamped(j, "freq_hz", d_.ctl.sine.freq_hz, kSineFreqMinHz, kSineFreqMaxHz);
+    set_clamped(j, "level_db", d_.ctl.sine.level_db, kLevelMinDb, kLevelMaxDb);
   }));
 
   svr.Put("/api/generators/noise", json_route([this](const json& j, const httplib::Request&,
@@ -1580,9 +1604,7 @@ void WebServer::install_routes() {
       }
       d_.ctl.noise.mode.store(static_cast<uint8_t>(m));
     }
-    if (j.contains("level_db")) {
-      d_.ctl.noise.level_db.store(std::clamp(j["level_db"].get<float>(), kLevelMinDb, kLevelMaxDb));
-    }
+    set_clamped(j, "level_db", d_.ctl.noise.level_db, kLevelMinDb, kLevelMaxDb);
   }));
 
   svr.Put("/api/generators/ping", json_route([this](const json& j, const httplib::Request&,
@@ -1594,22 +1616,15 @@ void WebServer::install_routes() {
       }
       d_.ctl.ping.variant.store(static_cast<uint8_t>(v));
     }
-    if (j.contains("interval_s")) {
-      d_.ctl.ping.interval_s.store(
-          std::clamp(j["interval_s"].get<float>(), kPingIntervalMinS, kPingIntervalMaxS));
-    }
-    if (j.contains("level_db")) {
-      d_.ctl.ping.level_db.store(std::clamp(j["level_db"].get<float>(), kLevelMinDb, kLevelMaxDb));
-    }
+    set_clamped(j, "interval_s", d_.ctl.ping.interval_s, kPingIntervalMinS, kPingIntervalMaxS);
+    set_clamped(j, "level_db", d_.ctl.ping.level_db, kLevelMinDb, kLevelMaxDb);
     // Tells the generator to reschedule from the current sample.
     d_.ctl.ping.epoch.fetch_add(1);
   }));
 
   svr.Put("/api/generators/music", json_route([this](const json& j, const httplib::Request&,
                                                      httplib::Response&) {
-    if (j.contains("level_db")) {
-      d_.ctl.music.level_db.store(std::clamp(j["level_db"].get<float>(), kLevelMinDb, kLevelMaxDb));
-    }
+    set_clamped(j, "level_db", d_.ctl.music.level_db, kLevelMinDb, kLevelMaxDb);
   }));
 
   svr.Put("/api/channel-map", json_route([this](const json& j, const httplib::Request&,
@@ -1630,12 +1645,30 @@ void WebServer::install_routes() {
       d_.ctl.output_map[i].store(static_cast<uint8_t>(omap[i]));
     }
   }));
+}
 
-  // ---- network audio input --------------------------------------------------------------
-  //
-  // A network channel is an input like any other once it is here: it is metered, it appears in
-  // the scope, it can be routed to an output with {"type":"input","index":N}, and it is a legal
-  // xcorr operand against an ADC channel. This endpoint is only about the link itself.
+// ---- network audio input --------------------------------------------------------------
+//
+// A network channel is an input like any other once it is here: it is metered, it appears in
+// the scope, it can be routed to an output with {"type":"input","index":N}, and it is a legal
+// xcorr operand against an ADC channel. This endpoint is only about the link itself.
+// The link's settings and state, as both GET and PUT answer them.
+json WebServer::net_state_json() {
+  return json{{"enabled", d_.ctl.net.enabled.load()},
+              {"listening", d_.net.listening()},
+              {"port", d_.net.port()},
+              {"delay_ms", d_.ctl.net.delay_ms.load()},
+              {"delay_frames", d_.ctl.net.delay_frames.load()},
+              {"forget_after_min", d_.ctl.net.forget_after_min.load()},
+              {"inputs", d_.net.count()},
+              {"inputs_configured", d_.ctl.net.inputs.load()},
+              {"inputs_max", opt_.net_inputs_max},
+              {"error", d_.net.last_error()}};
+}
+
+void WebServer::install_net_routes() {
+  httplib::Server& svr = *svr_;
+
   svr.Get("/api/net", [this](const httplib::Request& req, httplib::Response& res) {
     // ?connected=1: only the channels a sender is on (or =0: only the others), so 16 empty rows
     // do not bury the two that matter.
@@ -1695,22 +1728,13 @@ void WebServer::install_routes() {
                        {"peak", c.peak},
                        {"peak_db", as.meters[input].peak_db}});
     }
-    const uint64_t delay = d_.ctl.net.delay_frames.load();
-    send_json(res, json{{"enabled", d_.ctl.net.enabled.load()},
-                        {"listening", d_.net.listening()},
-                        {"port", d_.net.port()},
-                        {"delay_ms", d_.ctl.net.delay_ms.load()},
-                        {"delay_frames", delay},
-                        {"forget_after_min", d_.ctl.net.forget_after_min.load()},
-                        {"rate", d_.engine.rate()},
-                        {"n_now", d_.ring.counter()},
-                        {"unix_ms", unix_ms_now()},
-                        {"lead_seconds", delay / rate},
-                        {"error", d_.net.last_error()},
-                        {"inputs", d_.net.count()},
-                        {"inputs_configured", d_.ctl.net.inputs.load()},
-                        {"inputs_max", opt_.net_inputs_max},
-                        {"channels", chans}});
+    json out = net_state_json();
+    out.update({{"rate", d_.engine.rate()},
+                {"n_now", d_.ring.counter()},
+                {"unix_ms", unix_ms_now()},
+                {"lead_seconds", out["delay_frames"].get<uint64_t>() / rate},
+                {"channels", chans}});
+    send_json(res, out);
   });
 
   // Body: {"enabled": bool, "delay_ms": N, "port": N, "forget_after_min": N}. Changing the port rebinds the listener,
@@ -1778,16 +1802,9 @@ void WebServer::install_routes() {
       d_.net.start(static_cast<uint16_t>(want_port));  // becomes the configured port either way
     }
 
-    send_json(res, json{{"enabled", on},
-                        {"listening", d_.net.listening()},
-                        {"port", d_.net.port()},
-                        {"delay_ms", d_.ctl.net.delay_ms.load()},
-                        {"delay_frames", d_.ctl.net.delay_frames.load()},
-                        {"forget_after_min", d_.ctl.net.forget_after_min.load()},
-                        {"inputs", d_.net.count()},
-                        {"inputs_configured", d_.ctl.net.inputs.load()},
-                        {"inputs_max", opt_.net_inputs_max},
-                        {"error", !inputs_error.empty() ? inputs_error : d_.net.last_error()}});
+    json out = net_state_json();
+    if (!inputs_error.empty()) out["error"] = inputs_error;
+    send_json(res, out);
   }));
 
   // Takes a channel nobody is sending on off the console. Its ring column keeps whatever audio
@@ -1799,6 +1816,10 @@ void WebServer::install_routes() {
     if (!d_.net.forget_channel(c)) return send_error(res, 409, "a sender is on this channel");
     send_ok(res);
   });
+}
+
+void WebServer::install_capture_routes() {
+  httplib::Server& svr = *svr_;
 
   svr.Post("/api/capture/freeze", [this](const httplib::Request&, httplib::Response& res) {
     const CaptureStatus cs = d_.capture.freeze(d_.engine.stats().generation, d_.ctl.ping_log.recent());
@@ -1888,8 +1909,7 @@ void WebServer::install_routes() {
   // or the live ring's last `seconds`. Built in memory from post-validated chunks before a byte is
   // sent, so a span the writer laps is a 410, not a file with stitched audio, and no lock is held
   // across network I/O. See docs/api.md, "GET /api/capture/wav".
-  svr.Get("/api/capture/wav", [this, input_info](const httplib::Request& req,
-                                                 httplib::Response& res) {
+  svr.Get("/api/capture/wav", [this](const httplib::Request& req, httplib::Response& res) {
     InputSelector sel;
     if (!parse_selector(req, &sel, res)) return;
     WavFormat fmt = WavFormat::F32;
@@ -1911,8 +1931,7 @@ void WebServer::install_routes() {
 
     const InputInfo info = input_info();
     const InputSelection pick = resolve_inputs(sel, info.layout, info.net);
-    if (!pick.ok()) return send_selection_error(res, pick);
-    if (pick.inputs.empty()) return send_error(res, 400, "the selector matches no inputs on this board");
+    if (reply_unresolved(res, pick)) return;
 
     // The span is resolved once the build is ours, so a wait for another export cannot age it.
     std::unique_lock<std::timed_mutex> build(wav_build_m_, std::defer_lock);
@@ -2035,13 +2054,9 @@ void WebServer::install_routes() {
     const XcorrResult r = d_.capture.xcorr(a, b, start, len, 0, da, db);
     if (!r.ok) return send_error(res, 400, r.error);
 
-    const double c = 343.0;  // speed of sound, m/s
-    send_json(res, json{{"lag_samples", r.lag_samples},
-                        {"lag_ms", r.lag_ms},
-                        {"lag_m", r.lag_ms * c / 1000.0},
-                        {"confidence", r.confidence},
-                        {"peak", r.peak},
-                        {"denoised", da > 0.0f || db > 0.0f}});
+    json out = xcorr_json(r);
+    out["denoised"] = da > 0.0f || db > 0.0f;
+    send_json(res, out);
   }));
 
   svr.Get("/api/pings/recent", [this](const httplib::Request&, httplib::Response& res) {
@@ -2051,12 +2066,16 @@ void WebServer::install_routes() {
     }
     send_json(res, arr);
   });
+}
 
-  // ---- "Genie" helpers -------------------------------------------------------------------
-  // Convenience endpoints that fold the raw telemetry/measurement primitives above into one
-  // direct answer, for headless/scripted use. They add no capability the other endpoints lack:
-  // sound is a thin wrapper over the analysis snapshot, sync over the freeze+xcorr path. See
-  // docs/api.md, "Genie helpers".
+// ---- "Genie" helpers -------------------------------------------------------------------
+// Convenience endpoints that fold the raw telemetry/measurement primitives above into one
+// direct answer, for headless/scripted use. They add no capability the other endpoints lack:
+// sound is a thin wrapper over the analysis snapshot, sync over the freeze+xcorr path. See
+// docs/api.md, "Genie helpers".
+
+void WebServer::install_genie_routes() {
+  httplib::Server& svr = *svr_;
 
   // "Is there sound on a channel?" Inputs by the shared selector (ch list, or device/stream of a
   // NET sender, or kind); every input when none is given. Per channel:
@@ -2066,8 +2085,7 @@ void WebServer::install_routes() {
   //              input's noise floor and a stopped input's hold both fail
   // plus who the input is (label/name/kind/net) and the tone detector. expect_hz (one per returned
   // channel, or one for all) and tol_hz add tone.match. See docs/api.md, "Genie helpers".
-  svr.Get("/api/genie/sound", [this, input_info](const httplib::Request& req,
-                                                 httplib::Response& res) {
+  svr.Get("/api/genie/sound", [this](const httplib::Request& req, httplib::Response& res) {
     InputSelector sel;
     if (!parse_selector(req, &sel, res)) return;
     double threshold = kGenieSoundThresholdDb, min_rms = kGeniePlayingRmsDb, tol = kGenieToneTolHz;
@@ -2085,8 +2103,7 @@ void WebServer::install_routes() {
 
     const InputInfo info = input_info();
     const InputSelection pick = resolve_inputs(sel, info.layout, info.net);
-    if (!pick.ok()) return send_selection_error(res, pick);
-    if (pick.inputs.empty()) return send_error(res, 400, "the selector matches no inputs on this board");
+    if (reply_unresolved(res, pick)) return;
     if (want_match && expect.size() != 1 && expect.size() != pick.inputs.size()) {
       return send_error(res, 400,
                         "expect_hz has " + std::to_string(expect.size()) + " values for " +
@@ -2134,1034 +2151,1019 @@ void WebServer::install_routes() {
     send_json(res, out);
   });
 
-  // "Wait until something happens on an input" instead of a sleep-and-poll loop: blocks until
-  // `until` has held hold_ms on any selected input (all=1: every one), or timeout_s passes. Looks
-  // every analysis refresh (100 ms) at the analysis snapshot and the NET status, re-resolving a
-  // device/stream selector each time so it follows a sender that moves. A timeout is a 200 with
-  // met:false and a reason. At most kGenieMaxWaits at once (429 beyond): each parks a worker.
-  // The condition itself is WaitTracker's (genie_wait.h); see docs/api.md, "Genie helpers".
-  svr.Get("/api/genie/wait", [this, input_info](const httplib::Request& req,
-                                                httplib::Response& res) {
-    // ---- Parameters -------------------------------------------------------------------------
-    WaitCondition cond;
-    if (!req.has_param("until") || !parse_wait_until(req.get_param_value("until"), &cond.until))
-      return send_error(res, 400, "until must be sound, silence, tone, live or change");
-    InputSelector sel;
-    if (!parse_selector(req, &sel, res)) return;
-    if (!query_number(req, "threshold_db", &cond.threshold_db) ||
-        !query_number(req, "min_rms_db", &cond.min_rms_db))
-      return send_error(res, 400, "threshold_db and min_rms_db are numbers in dB");
-    // expect_hz is the name genie/sound and genie/watch use: the same thing here (one value).
-    if (req.has_param("freq_hz") && req.has_param("expect_hz"))
-      return send_error(res, 400, "freq_hz and expect_hz are one parameter here: pass one");
-    const char* freq_key = req.has_param("expect_hz") ? "expect_hz" : "freq_hz";
-    if ((req.has_param(freq_key) || req.has_param("tol_hz")) && cond.until != WaitUntil::Tone)
-      return send_error(res, 400, std::string(freq_key) + " and tol_hz are for until=tone");
-    if (req.has_param(freq_key)) {
-      double f = 0;
-      if (!query_number(req, freq_key, &f) || f <= 0)
-        return send_error(res, 400, std::string(freq_key) + " must be one frequency in Hz > 0");
-      cond.freq_hz = f;
-    }
-    if (!query_number(req, "tol_hz", &cond.tol_hz) || cond.tol_hz < 0)
-      return send_error(res, 400, "tol_hz must be a number >= 0");
-    const uint64_t max_ms = static_cast<uint64_t>(kGenieWaitMaxTimeoutS * 1000);
-    if (!query_uint(req, "hold_ms", &cond.hold_ms) || cond.hold_ms > max_ms)
-      return send_error(res, 400, "hold_ms must be 0.." + std::to_string(max_ms));
-    double timeout_s = kGenieWaitTimeoutS;
-    if (!query_number(req, "timeout_s", &timeout_s) || timeout_s < 0 ||
-        timeout_s > kGenieWaitMaxTimeoutS)
-      return send_error(res, 400, "timeout_s must be 0.." +
-                                      std::to_string(static_cast<int>(kGenieWaitMaxTimeoutS)));
-    for (const char* key : {"all", "any"}) {
-      if (!req.has_param(key)) continue;
-      const std::string v = req.get_param_value(key);
-      if (v != "0" && v != "1" && v != "true" && v != "false")
-        return send_error(res, 400, std::string(key) + " must be 0 or 1");
-    }
-    auto flag = [&req](const char* key) {
-      const std::string v = req.get_param_value(key);
-      return v == "1" || v == "true";
-    };
-    const bool all_given = req.has_param("all"), any_given = req.has_param("any");
-    if (all_given && any_given && flag("all") == flag("any"))
-      return send_error(res, 400, "all and any contradict each other: pass one");
-    cond.all = all_given ? flag("all") : any_given && !flag("any");
+  svr.Get("/api/genie/wait", [this](const httplib::Request& req, httplib::Response& res) {
+    genie_wait(req, res);
+  });
+  svr.Get("/api/genie/watch", [this](const httplib::Request& req, httplib::Response& res) {
+    genie_watch(req, res);
+  });
+  svr.Get("/api/genie/sync", [this](const httplib::Request& req, httplib::Response& res) {
+    genie_sync(req, res);
+  });
+}
 
-    // Only a network input has a sender to be live: with no selector, the network inputs.
-    if (cond.until == WaitUntil::Live) {
-      if (sel.kind && *sel.kind != InputKind::Net)
-        return send_error(res, 400, "until=live is about network senders: kind must be net");
-      for (unsigned c : sel.ch) {
-        if (!channels().is_net(c))
-          return send_error(res, 400, "until=live is about network senders: input " +
-                                          std::to_string(c) + " is not a network input");
-      }
-      if (sel.ch.empty() && !sel.by_sender()) sel.kind = InputKind::Net;
-    }
+// "Wait until something happens on an input" instead of a sleep-and-poll loop: blocks until
+// `until` has held hold_ms on any selected input (all=1: every one), or timeout_s passes. Looks
+// every analysis refresh (100 ms) at the analysis snapshot and the NET status, re-resolving a
+// device/stream selector each time so it follows a sender that moves. A timeout is a 200 with
+// met:false and a reason. At most kGenieMaxWaits at once (429 beyond): each parks a worker.
+// The condition itself is WaitTracker's (genie_wait.h); see docs/api.md, "Genie helpers".
+void WebServer::genie_wait(const httplib::Request& req, httplib::Response& res) {
+  // ---- Parameters -------------------------------------------------------------------------
+  WaitCondition cond;
+  if (!req.has_param("until") || !parse_wait_until(req.get_param_value("until"), &cond.until))
+    return send_error(res, 400, "until must be sound, silence, tone, live or change");
+  InputSelector sel;
+  if (!parse_selector(req, &sel, res)) return;
+  if (!query_number(req, "threshold_db", &cond.threshold_db) ||
+      !query_number(req, "min_rms_db", &cond.min_rms_db))
+    return send_error(res, 400, "threshold_db and min_rms_db are numbers in dB");
+  // expect_hz is the name genie/sound and genie/watch use: the same thing here (one value).
+  if (req.has_param("freq_hz") && req.has_param("expect_hz"))
+    return send_error(res, 400, "freq_hz and expect_hz are one parameter here: pass one");
+  const char* freq_key = req.has_param("expect_hz") ? "expect_hz" : "freq_hz";
+  if ((req.has_param(freq_key) || req.has_param("tol_hz")) && cond.until != WaitUntil::Tone)
+    return send_error(res, 400, std::string(freq_key) + " and tol_hz are for until=tone");
+  if (req.has_param(freq_key)) {
+    double f = 0;
+    if (!query_number(req, freq_key, &f) || f <= 0)
+      return send_error(res, 400, std::string(freq_key) + " must be one frequency in Hz > 0");
+    cond.freq_hz = f;
+  }
+  if (!query_number(req, "tol_hz", &cond.tol_hz) || cond.tol_hz < 0)
+    return send_error(res, 400, "tol_hz must be a number >= 0");
+  const uint64_t max_ms = static_cast<uint64_t>(kGenieWaitMaxTimeoutS * 1000);
+  if (!query_uint(req, "hold_ms", &cond.hold_ms) || cond.hold_ms > max_ms)
+    return send_error(res, 400, "hold_ms must be 0.." + std::to_string(max_ms));
+  double timeout_s = kGenieWaitTimeoutS;
+  if (!query_number(req, "timeout_s", &timeout_s) || timeout_s < 0 ||
+      timeout_s > kGenieWaitMaxTimeoutS)
+    return send_error(res, 400, "timeout_s must be 0.." +
+                                    std::to_string(static_cast<int>(kGenieWaitMaxTimeoutS)));
+  for (const char* key : {"all", "any"}) {
+    if (!req.has_param(key)) continue;
+    const std::string v = req.get_param_value(key);
+    if (v != "0" && v != "1" && v != "true" && v != "false")
+      return send_error(res, 400, std::string(key) + " must be 0 or 1");
+  }
+  auto flag = [&req](const char* key) {
+    const std::string v = req.get_param_value(key);
+    return v == "1" || v == "true";
+  };
+  const bool all_given = req.has_param("all"), any_given = req.has_param("any");
+  if (all_given && any_given && flag("all") == flag("any"))
+    return send_error(res, 400, "all and any contradict each other: pass one");
+  cond.all = all_given ? flag("all") : any_given && !flag("any");
 
-    // A selector that cannot resolve on any tick is the caller's mistake: say so now. One that
-    // names a sender not connected yet (404) is what a wait is for.
-    {
-      const InputInfo info = input_info();
-      const InputSelection pick = resolve_inputs(sel, info.layout, info.net);
-      if (pick.status == 400) return send_selection_error(res, pick);
-      if (pick.ok() && pick.inputs.empty())
-        return send_error(res, 400, "the selector matches no inputs on this board");
+  // Only a network input has a sender to be live: with no selector, the network inputs.
+  if (cond.until == WaitUntil::Live) {
+    if (sel.kind && *sel.kind != InputKind::Net)
+      return send_error(res, 400, "until=live is about network senders: kind must be net");
+    for (unsigned c : sel.ch) {
+      if (!channels().is_net(c))
+        return send_error(res, 400, "until=live is about network senders: input " +
+                                        std::to_string(c) + " is not a network input");
     }
+    if (sel.ch.empty() && !sel.by_sender()) sel.kind = InputKind::Net;
+  }
 
-    if (genie_waits_.fetch_add(1) >= kGenieMaxWaits) {
-      genie_waits_.fetch_sub(1);
-      return send_error(res, 429,
-                        "already " + std::to_string(kGenieMaxWaits) +
-                            " genie/wait requests pending: retry when one has answered");
-    }
-    struct Slot {
-      std::atomic<unsigned>& n;
-      ~Slot() { n.fetch_sub(1); }
-    } slot{genie_waits_};
+  // A selector that cannot resolve on any tick is the caller's mistake: say so now. One that
+  // names a sender not connected yet (404) is what a wait is for.
+  {
+    const InputInfo info = input_info();
+    const InputSelection pick = resolve_inputs(sel, info.layout, info.net);
+    if (pick.status == 400) return send_selection_error(res, pick);
+    if (pick.ok() && pick.inputs.empty()) return send_error(res, 400, kNoInputsMatch);
+  }
 
-    // ---- The wait ---------------------------------------------------------------------------
-    using namespace std::chrono;
-    const auto t0 = steady_clock::now();
-    const int64_t t0_unix_ms = unix_ms_now();
-    const uint64_t timeout_ms = static_cast<uint64_t>(std::llround(timeout_s * 1000));
-    WaitTracker tracker(cond);
-    std::optional<InputInfo> last;  // the last tick's (InputInfo holds a reference: no assignment)
-    InputSelection pick;
-    AnalysisSnapshot s;
-    std::optional<std::vector<unsigned>> first_inputs;
-    // A sender that stops by closing its PCM (aplay ending, a killed player) is no longer
-    // connected, so its selector stops resolving: for silence and change, keep evaluating the
-    // inputs it was last on (its audio drains through the ring, then they read silent), unless
-    // another sender has taken them.
-    const bool keep_after_leave =
-        sel.by_sender() && (cond.until == WaitUntil::Silence || cond.until == WaitUntil::Change);
-    std::vector<unsigned> resolved_inputs, eval;
-    bool sender_left = false;
-    bool met = false;
-    uint64_t elapsed = 0;
-    for (;;) {
-      last.emplace(input_info());
-      const InputInfo& info = *last;
-      pick = resolve_inputs(sel, info.layout, info.net);
-      s = d_.analysis.snapshot();
-      std::vector<WaitSample> now;
-      eval.clear();
-      sender_left = false;
-      if (pick.ok()) {
-        if (!first_inputs) first_inputs = pick.inputs;
-        resolved_inputs = pick.inputs;
-        eval = pick.inputs;
-      } else if (keep_after_leave && pick.status == 404 && !resolved_inputs.empty()) {
-        for (unsigned c : resolved_inputs) {
-          const NetChannelStatus* n = info.net_status(c);
-          if (!n || !n->connected) eval.push_back(c);
-        }
-        sender_left = !eval.empty();
-      }
-      {
-        for (unsigned c : eval) {
-          WaitSample w;
-          w.ch = c;
-          w.rms_db = s.meters[c].rms_db;
-          w.peak_now_db = s.meters[c].peak_now_db;
-          w.tone_valid = s.tone[c].valid;
-          w.tone_hz = s.tone[c].freq_hz;
-          if (const NetChannelStatus* n = info.net_status(c)) {
-            w.streaming = n->state == "streaming";
-            w.frames_received = n->frames_received;
-          }
-          now.push_back(w);
-        }
-      }
-      elapsed = static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now() - t0).count());
-      if (tracker.update(elapsed, now, s.sample)) {
-        met = true;
-        break;
-      }
-      if (elapsed >= timeout_ms) break;
-      // A daemon stopping must not wait out anyone's timeout (the worker pool joins this
-      // thread), and a client that hung up has nobody to answer.
-      if (!running_.load()) return send_error(res, 503, "the daemon is shutting down");
-      if (req.is_connection_closed()) return;
-      std::this_thread::sleep_for(milliseconds(std::min<uint64_t>(kGenieWaitTickMs,
-                                                                   timeout_ms - elapsed)));
-    }
+  const StreamSlot slot(genie_waits_, kGenieMaxWaits, "genie/wait");
+  if (!slot.acquired()) {
+    return send_error(res, 429,
+                      "already " + std::to_string(kGenieMaxWaits) +
+                          " genie/wait requests pending: retry when one has answered");
+  }
 
-    // ---- The reply --------------------------------------------------------------------------
+  // ---- The wait ---------------------------------------------------------------------------
+  using namespace std::chrono;
+  const auto t0 = steady_clock::now();
+  const int64_t t0_unix_ms = unix_ms_now();
+  const uint64_t timeout_ms = static_cast<uint64_t>(std::llround(timeout_s * 1000));
+  WaitTracker tracker(cond);
+  std::optional<InputInfo> last;  // the last tick's (InputInfo holds a reference: no assignment)
+  InputSelection pick;
+  AnalysisSnapshot s;
+  std::optional<std::vector<unsigned>> first_inputs;
+  // A sender that stops by closing its PCM (aplay ending, a killed player) is no longer
+  // connected, so its selector stops resolving: for silence and change, keep evaluating the
+  // inputs it was last on (its audio drains through the ring, then they read silent), unless
+  // another sender has taken them.
+  const bool keep_after_leave =
+      sel.by_sender() && (cond.until == WaitUntil::Silence || cond.until == WaitUntil::Change);
+  std::vector<unsigned> resolved_inputs, eval;
+  bool sender_left = false;
+  bool met = false;
+  uint64_t elapsed = 0;
+  for (;;) {
+    last.emplace(input_info());
     const InputInfo& info = *last;
-    const double rate = d_.engine.rate();
-    json chans = json::array();
-    std::vector<WaitNetInput> net_inputs;
+    pick = resolve_inputs(sel, info.layout, info.net);
+    s = d_.analysis.snapshot();
+    std::vector<WaitSample> now;
+    eval.clear();
+    sender_left = false;
+    if (pick.ok()) {
+      if (!first_inputs) first_inputs = pick.inputs;
+      resolved_inputs = pick.inputs;
+      eval = pick.inputs;
+    } else if (keep_after_leave && pick.status == 404 && !resolved_inputs.empty()) {
+      for (unsigned c : resolved_inputs) {
+        const NetChannelStatus* n = info.net_status(c);
+        if (!n || !n->connected) eval.push_back(c);
+      }
+      sender_left = !eval.empty();
+    }
     {
       for (unsigned c : eval) {
-        const ChannelMeters& m = s.meters[c];
-        const NetChannelStatus* n = info.net_status(c);
-        json j{{"ch", c}};
-        j.update(info.genie_json(c));
-        if (n) {
-          j["net"]["frames_received"] = n->frames_received;
-          j["net"]["frames_per_s"] = n->frames_per_s ? json(*n->frames_per_s) : json(nullptr);
-          j["net"]["last_audio_ms_ago"] =
-              n->last_audio_ms_ago ? json(*n->last_audio_ms_ago) : json(nullptr);
-          net_inputs.push_back({info.label(c), n->device.empty() ? n->last_device : n->device,
-                                n->state, n->last_audio_ms_ago});
-        }
         WaitSample w;
-        w.rms_db = m.rms_db;
-        w.peak_now_db = m.peak_now_db;
-        const int flip = tracker.changed(c);
-        j.update({{"device", n ? json(n->device) : json(nullptr)},
-                  {"holds", tracker.holds(c)},
-                  {"playing", wait_playing(cond, w)},
-                  {"sound_now", m.peak_now_db > cond.threshold_db},
-                  {"rms_db", m.rms_db},
-                  {"peak_now_db", m.peak_now_db},
-                  {"tone", tone_json(s.tone[c])},
-                  {"changed", flip > 0 ? json("on") : flip < 0 ? json("off") : json(nullptr)}});
-        chans.push_back(std::move(j));
-      }
-    }
-    // Where the condition started holding: the first reading of the run that met it. The ring's
-    // audio was heard capture_delay before it reached the ring, so onset_ms (from the request) takes
-    // that off; `live` reads the link, not the ring, so its onset is the look's own time.
-    const double capture_delay_ms = rate > 0 ? 1000.0 * d_.ctl.capture_delay.load() / rate : 0.0;
-    json met_sample = nullptr, met_unix_ms = nullptr, onset_ms = nullptr;
-    if (met && tracker.met_onset()) {
-      const WaitTracker::Onset& o = *tracker.met_onset();
-      const int64_t at = unix_ms_at(o.sample, d_.ring.counter(), rate);
-      met_sample = o.sample;
-      met_unix_ms = at;
-      onset_ms = cond.until == WaitUntil::Live
-                     ? static_cast<int64_t>(o.t_ms)
-                     : at - std::llround(capture_delay_ms) - t0_unix_ms;
-    }
-    json out{{"met", met},
-             {"until", wait_until_name(cond.until)},
-             {"after_ms", elapsed},
-             {"met_sample", met_sample},
-             {"met_unix_ms", met_unix_ms},
-             {"onset_ms", onset_ms},
-             {"hold_ms", cond.hold_ms},
-             {"timeout_s", timeout_s},
-             {"all", cond.all},
-             {"threshold_db", cond.threshold_db},
-             {"min_rms_db", cond.min_rms_db},
-             {"sample", s.sample},
-             {"unix_ms", unix_ms_at(s.sample, d_.ring.counter(), rate)},
-             {"capture_delay_ms", capture_delay_ms},
-             {"resolved", pick.ok() ? resolved_json(sel, pick) : json(nullptr)},
-             {"moved_from", first_inputs && pick.ok() && *first_inputs != pick.inputs
-                                ? json(*first_inputs)
-                                : json(nullptr)},
-             {"channels", chans}};
-    if (sender_left) out["sender_left"] = true;
-    if (cond.until == WaitUntil::Tone) {
-      out["freq_hz"] = cond.freq_hz ? json(*cond.freq_hz) : json(nullptr);
-      out["tol_hz"] = cond.tol_hz;
-    }
-    if (!met) {
-      std::string reason;
-      if (!pick.ok() && !sender_left) {
-        reason = pick.error;
-        json seen = json::array();
-        for (const LastSeen& l : pick.last_seen) {
-          seen.push_back({{"input", l.input},
-                          {"channel", l.channel},
-                          {"last_device", l.last_device},
-                          {"last_stream", l.last_stream},
-                          {"state", l.state}});
+        w.ch = c;
+        w.rms_db = s.meters[c].rms_db;
+        w.peak_now_db = s.meters[c].peak_now_db;
+        w.tone_valid = s.tone[c].valid;
+        w.tone_hz = s.tone[c].freq_hz;
+        if (const NetChannelStatus* n = info.net_status(c)) {
+          w.streaming = n->state == "streaming";
+          w.frames_received = n->frames_received;
         }
-        out["last_seen"] = seen;
-      } else {
-        // The link explains a timeout only when the wait was about senders: a sender selector,
-        // or nothing but network inputs (an analog DUT hunt has idle NET inputs too).
-        reason = wait_net_reason(cond.until, net_inputs,
-                                 sel.by_sender() || net_inputs.size() == eval.size());
-      }
-      if (reason.empty()) {
-        char hold[32];
-        std::snprintf(hold, sizeof hold, "%g", timeout_s);
-        reason = std::string("timed out after ") + hold + " s: " + wait_until_name(cond.until) +
-                 " did not hold for " + std::to_string(cond.hold_ms) + " ms on " +
-                 (cond.all ? "every" : "any") + " selected input";
-      }
-      out["reason"] = reason;
-    }
-    send_json(res, out);
-  });
-
-  // "What happened on an input over a span": dropouts, clicks, level steps and, on a test tone,
-  // phase slips and distortion, each at its sample, plus the span's level statistics. from=past
-  // analyses the last `seconds` of the ring and answers at once; from=now waits for `seconds` to
-  // be captured first (at most 60). The analysis is WatchAnalyzer's (genie_watch.h), fed straight
-  // from the ring in post-validated chunks. At most kGenieMaxWatches at once (429 beyond). See
-  // docs/api.md, "Genie helpers".
-  svr.Get("/api/genie/watch", [this, input_info](const httplib::Request& req,
-                                                 httplib::Response& res) {
-    using namespace std::chrono;
-    const auto t_req = steady_clock::now();
-    // ---- Parameters -------------------------------------------------------------------------
-    InputSelector sel;
-    if (!parse_selector(req, &sel, res)) return;
-    const std::string from = req.has_param("from") ? req.get_param_value("from") : "past";
-    if (from != "past" && from != "now") return send_error(res, 400, "from must be past or now");
-    const bool now_mode = from == "now";
-    double seconds = kGenieWatchSeconds, block_ms = kGenieWatchBlockMs;
-    WatchParams wp;
-    if (!query_number(req, "seconds", &seconds) || seconds <= 0)
-      return send_error(res, 400, "seconds must be a number > 0");
-    if (!query_number(req, "block_ms", &block_ms) || block_ms < 1 || block_ms > 100)
-      return send_error(res, 400, "block_ms must be 1..100");
-    if (!query_number(req, "silence_db", &wp.silence_db) || wp.silence_db < -150 || wp.silence_db > 0)
-      return send_error(res, 400, "silence_db must be -150..0 (dBFS)");
-    if (!query_number(req, "click_k", &wp.click_k) || wp.click_k < 2 || wp.click_k > 1000)
-      return send_error(res, 400, "click_k must be 2..1000");
-    if (!query_number(req, "resid_dbc", &wp.resid_dbc) || wp.resid_dbc < -200 || wp.resid_dbc > 0)
-      return send_error(res, 400, "resid_dbc must be -200..0 (dB against the tone)");
-    if (!query_number(req, "slip_deg", &wp.slip_deg) || wp.slip_deg <= 0 || wp.slip_deg > 180)
-      return send_error(res, 400, "slip_deg must be > 0 and <= 180");
-    if (!query_number(req, "level_step_db", &wp.level_step_db) || wp.level_step_db <= 0 ||
-        wp.level_step_db > 100)
-      return send_error(res, 400, "level_step_db must be > 0 and <= 100");
-    if (req.has_param("freq_hz"))
-      return send_error(res, 400, "genie/watch takes the expected frequency as expect_hz");
-    const std::string expect = req.has_param("expect_hz") ? req.get_param_value("expect_hz") : "auto";
-    std::vector<double> expect_hz;  // empty: auto or none
-    const double rate = d_.engine.rate();
-    wp.rate = rate;
-    wp.block = std::max(16u, static_cast<unsigned>(std::llround(block_ms * rate / 1000.0)));
-    // A tone needs a whole cycle in a block to be fitted, and must be below Nyquist.
-    const double min_hz = rate / wp.block, max_hz = rate / 2 * 0.95;
-    if (expect != "auto" && expect != "none") {
-      if (!parse_f64_list(expect, &expect_hz) ||
-          std::any_of(expect_hz.begin(), expect_hz.end(),
-                      [&](double f) { return f < min_hz || f > max_hz; })) {
-        char msg[200];
-        std::snprintf(msg, sizeof msg,
-                      "expect_hz is auto, none, or frequencies in Hz, comma-separated, each "
-                      "%.0f..%.0f (one cycle per block_ms up to Nyquist)",
-                      std::ceil(min_hz), std::floor(max_hz));
-        return send_error(res, 400, msg);
+        now.push_back(w);
       }
     }
-
-    InputInfo info0 = input_info();
-    const InputSelection pick = resolve_inputs(sel, info0.layout, info0.net);
-    if (!pick.ok()) return send_selection_error(res, pick);
-    if (pick.inputs.empty()) return send_error(res, 400, "the selector matches no inputs on this board");
-    if (pick.inputs.size() > kGenieWatchMaxInputs)
-      return send_error(res, 400, std::to_string(pick.inputs.size()) + " inputs selected: at most " +
-                                      std::to_string(kGenieWatchMaxInputs) +
-                                      " per watch (narrow it with ch=, device= or kind=)");
-    if (!expect_hz.empty() && expect_hz.size() != 1 && expect_hz.size() != pick.inputs.size())
-      return send_error(res, 400, "expect_hz has " + std::to_string(expect_hz.size()) + " values for " +
-                                      std::to_string(pick.inputs.size()) +
-                                      " channels: give one for all or one per channel, in order");
-
-    // The span: never nearer than kGenieWatchMarginS to the ring's oldest sample, so it is still
-    // there while it is read.
-    const double ring_s = static_cast<double>(d_.ring.span()) / rate;
-    const double max_s = std::floor((now_mode ? std::min(kGenieWatchNowMaxS, ring_s - kGenieWatchMarginS)
-                                              : ring_s - kGenieWatchMarginS) * 10) / 10;
-    if (seconds > max_s) {
-      char msg[160];
-      std::snprintf(msg, sizeof msg, "seconds must be at most %.1f for from=%s (the ring holds %.1f s)",
-                    max_s, from.c_str(), ring_s);
-      return send_error(res, 400, msg);
+    elapsed = static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now() - t0).count());
+    if (tracker.update(elapsed, now, s.sample)) {
+      met = true;
+      break;
     }
-    const uint64_t len = static_cast<uint64_t>(std::llround(seconds * rate));
-    if (len < wp.block) return send_error(res, 400, "seconds is shorter than one block");
+    if (elapsed >= timeout_ms) break;
+    // A daemon stopping must not wait out anyone's timeout (the worker pool joins this
+    // thread), and a client that hung up has nobody to answer.
+    if (!running_.load()) return send_error(res, 503, "the daemon is shutting down");
+    if (req.is_connection_closed()) return;
+    std::this_thread::sleep_for(milliseconds(std::min<uint64_t>(kGenieWaitTickMs,
+                                                                 timeout_ms - elapsed)));
+  }
 
-    if (genie_watches_.fetch_add(1) >= kGenieMaxWatches) {
-      genie_watches_.fetch_sub(1);
-      return send_error(res, 429,
-                        "already " + std::to_string(kGenieMaxWatches) +
-                            " genie/watch requests running: retry when one has answered");
-    }
-    struct Slot {
-      std::atomic<unsigned>& n;
-      ~Slot() { n.fetch_sub(1); }
-    } slot{genie_watches_};
-
-    // ---- The span ---------------------------------------------------------------------------
-    uint64_t start = 0;
-    std::vector<NetChannelStatus> net0;
-    const EngineStats es0 = d_.engine.stats();
-    const uint32_t gen0 = es0.generation;
-    // from=past: whether a seam (an xrun, a capture-axis move) lies inside the span, from where
-    // the last one was — read before the head, so it is at or before the span's end.
-    bool seam_in_past = false;
-    if (!now_mode) {
-      const uint64_t head = d_.ring.counter();
-      if (head < len) {
-        char msg[120];
-        std::snprintf(msg, sizeof msg, "the ring holds only %.1f s so far", head / rate);
-        return send_error(res, 400, msg);
-      }
-      start = head - len;
-      seam_in_past = es0.generation_at > start && es0.generation_at < head;
-    } else {
-      start = d_.ring.counter();
-      net0 = info0.net;
-      // A stalled engine (a card that cannot be reopened) never gets there: give up 5 s late.
-      const auto deadline = steady_clock::now() + milliseconds(static_cast<int64_t>(seconds * 1000)) +
-                            std::chrono::seconds(5);
-      while (d_.ring.counter() < start + len) {
-        if (!running_.load()) return send_error(res, 503, "the daemon is shutting down");
-        if (req.is_connection_closed()) return;
-        if (steady_clock::now() > deadline)
-          return send_error(res, 503,
-                            "the engine is not advancing: " +
-                                std::to_string(d_.ring.counter() - start) + " of " +
-                                std::to_string(len) +
-                                " samples captured (see /api/state engine.last_error)");
-        const uint64_t left = start + len - d_.ring.counter();
-        std::this_thread::sleep_for(milliseconds(std::clamp<uint64_t>(
-            static_cast<uint64_t>(1000.0 * static_cast<double>(left) / rate) + 1, 1, 100)));
-      }
-    }
-    const uint32_t gen1 = d_.engine.stats().generation;
-    const InputInfo info = input_info();  // who is on each input now, at the span's end
-
-    // expect_hz per input: given, or auto from the tone detector now (the span's end).
-    const AnalysisSnapshot snap = d_.analysis.snapshot();
-    const size_t ni = pick.inputs.size();
-    std::vector<WatchAnalyzer> an;
-    std::vector<std::string> tone_note(ni), tone_src(ni);
-    an.reserve(ni);
-    for (size_t k = 0; k < ni; ++k) {
-      const unsigned c = pick.inputs[k];
-      WatchParams p = wp;
-      if (!expect_hz.empty()) {
-        p.tone_hz = expect_hz.size() == 1 ? expect_hz[0] : expect_hz[k];
-        tone_src[k] = "expect_hz";
-      } else if (expect == "auto") {
-        const ToneMetrics& t = snap.tone[c];
-        if (!t.valid) {
-          const char* why = tone_reason_name(t.reason);
-          tone_note[k] = std::string("auto: no valid tone at the span's end") +
-                         (why ? std::string(" (") + why + ")" : "");
-        } else if (t.freq_hz < min_hz || t.freq_hz > max_hz) {
-          char msg[120];
-          std::snprintf(msg, sizeof msg, "auto: the tone (%.1f Hz) is below one cycle per block: raise block_ms",
-                        t.freq_hz);
-          tone_note[k] = msg;
-        } else {
-          p.tone_hz = t.freq_hz;
-          tone_src[k] = "analysis";
-        }
-      }
-      an.emplace_back(p);
-    }
-
-    // ---- The analysis: every selected column out of each post-validated chunk ---------------
-    const auto t_an = steady_clock::now();
-    const unsigned total = d_.ring.channels();
-    std::vector<float> buf(kGenieWatchChunkFrames * total), col(kGenieWatchChunkFrames);
-    bool incomplete = false;
-    std::string reason;
-    uint64_t analysed = 0;
-    for (uint64_t off = 0; off < len;) {
-      const size_t n = static_cast<size_t>(std::min<uint64_t>(kGenieWatchChunkFrames, len - off));
-      if (!d_.ring.read_interleaved(start + off, n, buf.data())) {
-        incomplete = true;
-        char msg[160];
-        std::snprintf(msg, sizeof msg,
-                      "ring overwritten at sample %llu: the span left the ring while it was read; "
-                      "%.2f s of %.2f analysed",
-                      static_cast<unsigned long long>(start + off), off / rate, len / rate);
-        reason = msg;
-        break;
-      }
-      for (size_t k = 0; k < ni; ++k) {
-        const unsigned c = pick.inputs[k];
-        for (size_t i = 0; i < n; ++i) col[i] = buf[i * total + c];
-        an[k].feed(col.data(), n);
-      }
-      off += n;
-      analysed = off;
-    }
-    std::vector<WatchChannelResult> results;
-    results.reserve(ni);
-    for (size_t k = 0; k < ni; ++k) {
-      const unsigned c = pick.inputs[k];
-      results.push_back(an[k].finish([this, start, c](uint64_t off, size_t n, float* out) {
-        return d_.ring.read_channel(start + off, n, c, out);
-      }));
-    }
-    const auto t_done = steady_clock::now();
-
-    // ---- The reply --------------------------------------------------------------------------
-    const uint64_t head = d_.ring.counter();
-    // To `per` steps per unit (100: 0.01), as the nearest double prints: 440.001, not 440.00100000000003.
-    auto rnd = [](double v, double per) { return std::round(v * per) / per; };
-    auto opt = [&](const std::optional<double>& v, double q) {
-      return v ? json(rnd(*v, q)) : json(nullptr);
-    };
-    std::vector<WatchChannelEvents> evs;
-    json chans = json::array();
-    for (size_t k = 0; k < ni; ++k) {
-      const unsigned c = pick.inputs[k];
-      const WatchChannelResult& r = results[k];
+  // ---- The reply --------------------------------------------------------------------------
+  const InputInfo& info = *last;
+  const double rate = d_.engine.rate();
+  json chans = json::array();
+  std::vector<WaitNetInput> net_inputs;
+  {
+    for (unsigned c : eval) {
+      const ChannelMeters& m = s.meters[c];
       const NetChannelStatus* n = info.net_status(c);
-      // One sender's run of channels shares its holes: events merge across its members.
-      const int group = n && !n->state.empty() && n->stream_count > 1
-                            ? static_cast<int>(n->channel + 1 - n->stream_index)
-                            : -1;
-      evs.push_back({c, group, &r.events});
-      json counts = json::object();
-      for (size_t i = 0; i < kWatchKinds; ++i)
-        counts[watch_kind_name(static_cast<WatchKind>(i))] = r.counts[i];
-      json tone = nullptr;
-      if (r.tone) {
-        const WatchToneStats& t = *r.tone;
-        tone = {{"expect_hz", rnd(t.expect_hz, 1000)},
-                {"source", tone_src[k]},
-                {"blocks", t.blocks},
-                {"bad_blocks", t.bad_blocks},
-                {"freq_hz_median", opt(t.freq_hz_median, 1000)},
-                {"freq_hz_min", opt(t.freq_hz_min, 1000)},
-                {"freq_hz_max", opt(t.freq_hz_max, 1000)},
-                {"thd_n_pct_median", opt(t.thd_n_pct_median, 10000)},
-                {"thd_n_pct_max", opt(t.thd_n_pct_max, 10000)},
-                {"resid_dbc_median", opt(t.resid_dbc_median, 100)},
-                {"resid_dbc_max", opt(t.resid_dbc_max, 100)}};
-      }
-      json link = nullptr;
-      if (now_mode && n && info.layout.is_net(c)) {
-        const unsigned nc = c - info.layout.net_base();
-        if (nc < net0.size()) {
-          const NetChannelStatus& a = net0[nc];
-          auto delta = [](uint64_t x0, uint64_t x1) { return x1 >= x0 ? x1 - x0 : x1; };
-          link = {{"underruns", delta(a.underruns, n->underruns)},
-                  {"underrun_events", delta(a.underrun_events, n->underrun_events)},
-                  {"late_drops", delta(a.late_drops, n->late_drops)},
-                  {"range_drops", delta(a.range_drops, n->range_drops)},
-                  {"resyncs", delta(a.resyncs, n->resyncs)},
-                  {"reconnects", delta(a.connects, n->connects)},
-                  // A sender that only left is `state`, not someone else.
-                  {"device_changed", !n->device.empty() && a.device != n->device},
-                  {"state", n->state},
-                  {"frames_per_s", n->frames_per_s ? json(rnd(*n->frames_per_s, 10)) : json(nullptr)}};
-        }
-      }
       json j{{"ch", c}};
       j.update(info.genie_json(c));
-      j.update({{"sound_pct", rnd(r.sound_pct, 100)},
-                {"silent_s", rnd(r.silent_s, 1000)},
-                {"rms_db",
-                 {{"min", rnd(r.rms_db_min, 100)},
-                  {"p10", rnd(r.rms_db_p10, 100)},
-                  {"median", rnd(r.rms_db_median, 100)},
-                  {"max", rnd(r.rms_db_max, 100)}}},
-                {"peak_max_db", rnd(r.peak_max_db, 100)},
-                {"clipped_samples", r.clipped_samples},
-                {"counts", counts},
-                {"tone", tone},
-                {"tone_note", tone_note[k].empty() ? json(nullptr) : json(tone_note[k])},
-                {"link", link}});
+      if (n) {
+        j["net"]["frames_received"] = n->frames_received;
+        j["net"]["frames_per_s"] = n->frames_per_s ? json(*n->frames_per_s) : json(nullptr);
+        j["net"]["last_audio_ms_ago"] =
+            n->last_audio_ms_ago ? json(*n->last_audio_ms_ago) : json(nullptr);
+        net_inputs.push_back({info.label(c), n->device.empty() ? n->last_device : n->device,
+                              n->state, n->last_audio_ms_ago});
+      }
+      WaitSample w;
+      w.rms_db = m.rms_db;
+      w.peak_now_db = m.peak_now_db;
+      const int flip = tracker.changed(c);
+      j.update({{"device", n ? json(n->device) : json(nullptr)},
+                {"holds", tracker.holds(c)},
+                {"playing", wait_playing(cond, w)},
+                {"sound_now", m.peak_now_db > cond.threshold_db},
+                {"rms_db", m.rms_db},
+                {"peak_now_db", m.peak_now_db},
+                {"tone", tone_json(s.tone[c])},
+                {"changed", flip > 0 ? json("on") : flip < 0 ? json("off") : json(nullptr)}});
       chans.push_back(std::move(j));
     }
-    const auto merged = merge_watch_events(
-        evs, static_cast<uint64_t>(std::llround(kGenieWatchMergeMs * rate / 1000.0)));
-    json events = json::array();
-    for (size_t i = 0; i < merged.size() && i < kGenieWatchMaxEvents; ++i) {
-      const WatchEvent& e = merged[i].ev;
-      const uint64_t sample = start + e.offset;
-      json labels = json::array();
-      for (unsigned c : merged[i].ch) labels.push_back(info.label(c));
-      json j{{"kind", watch_kind_name(e.kind)},
-             {"ch", merged[i].ch},
-             {"labels", labels},
-             {"sample", sample},
-             {"t_s", rnd(static_cast<double>(e.offset) / rate, 10000)},
-             {"t_ago_s", rnd(static_cast<double>(head - sample) / rate, 1000)},
-             {"len_ms", rnd(1000.0 * static_cast<double>(e.len) / rate, 1000)}};
-      if (e.slip_samples) {
-        j["slip_samples"] = rnd(*e.slip_samples, 100);
-        j["slip_deg"] = rnd(*e.slip_deg, 10);
-      }
-      if (e.from_db) {
-        j["from_db"] = rnd(*e.from_db, 100);
-        j["to_db"] = rnd(*e.to_db, 100);
-      }
-      if (e.level_db) j["level_db"] = rnd(*e.level_db, 100);
-      if (e.resid_dbc) j["resid_dbc"] = rnd(*e.resid_dbc, 100);
-      if (e.kind == WatchKind::Gap) j["zeros"] = e.zeros;
-      if (e.click) j["click"] = true;
-      events.push_back(std::move(j));
-    }
-    bool truncated = merged.size() > kGenieWatchMaxEvents;
-    for (const WatchChannelResult& r : results) truncated |= r.events_truncated;
-
-    json out{{"from", from},
-             {"seconds", rnd(static_cast<double>(len) / rate, 10000)},
-             {"start_sample", start},
-             {"len", len},
-             {"analysed", analysed},
-             {"rate", rate},
-             {"block_ms", rnd(1000.0 * wp.block / rate, 1000)},
-             {"unix_ms_start", unix_ms_at(start, head, rate)},
-             {"t_ago_s_start", rnd(static_cast<double>(head - start) / rate, 1000)},
-             {"capture_delay_ms", rate > 0 ? 1000.0 * d_.ctl.capture_delay.load() / rate : 0.0},
-             {"generation", gen1},
-             {"generation_changed", now_mode ? gen1 != gen0 : seam_in_past},
-             {"incomplete", incomplete},
-             {"reason", incomplete ? json(reason) : json(nullptr)},
-             {"elapsed_ms", duration_cast<milliseconds>(t_done - t_req).count()},
-             {"analysis_ms", duration_cast<milliseconds>(t_done - t_an).count()},
-             {"params",
-              {{"silence_db", wp.silence_db},
-               {"click_k", wp.click_k},
-               {"expect_hz", expect_hz.empty() ? json(expect) : json(expect_hz)},
-               {"resid_dbc", wp.resid_dbc},
-               {"slip_deg", wp.slip_deg},
-               {"level_step_db", wp.level_step_db}}},
-             {"resolved", resolved_json(sel, pick)},
-             {"channels", chans},
-             {"events", events},
-             {"events_truncated", truncated}};
-    send_json(res, out);
-  });
-
-  // "Measure delay/sync between two inputs." A GET, so it runs straight from a browser address
-  // bar. Every query param is optional:
-  //   ch_a, ch_b       the pair by ring column; a=, b= the same by column or by sender
-  //                    ("<device>[/<stream>]", its first channel); device=/stream= alone = the L
-  //                    and R of that sender's run. Default: the first two inputs playing now.
-  //   cur_x, cur_y     two sample indices bracketing ONE window to measure
-  //   mode             pings (every ping marker), sliding (windows over the whole snapshot, for
-  //                    music or any DUT-played content), auto (pings when >= 3 arrive, else sliding)
-  //   win, step, min_confidence   the sliding windows; since / since_ms_ago  only audio after it
-  // Freeze handling follows intent: if the capture is already frozen (you sent POST
-  // /api/capture/freeze) it measures on that snapshot and leaves it frozen; otherwise it freezes,
-  // measures and unfreezes. A positive lag means the signal arrives later on ch_b. A measurement
-  // that finds nothing is a 200 with ok:false and a reason, never an empty summary to guess at.
-  svr.Get("/api/genie/sync", [this, input_info](const httplib::Request& req,
-                                                httplib::Response& res) {
-    // The snapshot was resumed or replaced (the console's Analyze/Resume, POST
-    // /api/capture/resume) while this call read it: its readings would mix two snapshots or none.
-    auto send_snapshot_lost = [](httplib::Response& r) {
-      send_error(r, 410, std::string(CaptureStore::kSnapshotLost) +
-                             " during the measurement (Analyze/Resume, or capture/freeze/resume): "
-                             "ask again");
-    };
-    // ---- Parameters -------------------------------------------------------------------------
-    const std::string mode = req.has_param("mode") ? req.get_param_value("mode") : "auto";
-    if (mode != "auto" && mode != "pings" && mode != "sliding")
-      return send_error(res, 400, "mode must be auto, pings or sliding");
-    const double rate = d_.engine.rate();
-    uint64_t win = sliding_default_window(rate), step = 0, since = 0;
-    if (!query_uint(req, "win", &win) || win < kSyncMinWindow || win > kXcorrMaxLen)
-      return send_error(res, 400, "win must be " + std::to_string(kSyncMinWindow) + ".." +
-                                      std::to_string(kXcorrMaxLen) + " samples");
-    step = win;
-    if (!query_uint(req, "step", &step) || step < 1)
-      return send_error(res, 400, "step must be a number of samples >= 1");
-    double min_conf = kSyncMinConfidence, since_ms_ago = -1.0;
-    if (!query_number(req, "min_confidence", &min_conf) || min_conf < 0)
-      return send_error(res, 400, "min_confidence must be a number >= 0");
-    if (req.has_param("since") && req.has_param("since_ms_ago"))
-      return send_error(res, 400, "since and since_ms_ago are two ways to say one thing: pass one");
-    if (!query_uint(req, "since", &since))
-      return send_error(res, 400, "since must be a sample index");
-    if (!query_number(req, "since_ms_ago", &since_ms_ago) ||
-        (req.has_param("since_ms_ago") && since_ms_ago < 0))
-      return send_error(res, 400, "since_ms_ago must be a number of ms >= 0");
-
-    // ---- The pair -----------------------------------------------------------------------------
-    const InputInfo info = input_info();
-    InputSelector run_sel;
-    if (!parse_selector(req, &run_sel, res)) return;
-    if (!run_sel.ch.empty() || run_sel.stream_index || run_sel.kind)
-      return send_error(res, 400,
-                        "genie/sync takes its pair as ch_a/ch_b, a/b or device/stream "
-                        "(not ch, stream_index or kind)");
-    const unsigned total = channels().total();
-    int a = -1, b = -1;
-    json resolved = nullptr;
-    if (run_sel.by_sender()) {
-      // device=/stream=: the left and right of that sender's run.
-      for (const char* k : {"ch_a", "ch_b", "a", "b"})
-        if (req.has_param(k))
-          return send_error(res, 400, std::string("device/stream measures the L/R of one sender: ") +
-                                          "pass it without " + k);
-      const InputSelection s = resolve_inputs(run_sel, info.layout, info.net);
-      if (!s.ok()) return send_selection_error(res, s);
-      const SelectedRun& run = s.runs.front();
-      if (run.inputs.size() < 2) {
-        return send_error(res, 400, "the sender on " + info.label(run.inputs.front()) +
-                                        " has one channel: pass a= and b= to pair it with another");
-      }
-      a = static_cast<int>(run.inputs[0]);
-      b = static_cast<int>(run.inputs[1]);
-      resolved = resolved_json(run_sel, s);
+  }
+  // Where the condition started holding: the first reading of the run that met it. The ring's
+  // audio was heard capture_delay before it reached the ring, so onset_ms (from the request) takes
+  // that off; `live` reads the link, not the ring, so its onset is the look's own time.
+  const double capture_delay_ms = rate > 0 ? 1000.0 * d_.ctl.capture_delay.load() / rate : 0.0;
+  json met_sample = nullptr, met_unix_ms = nullptr, onset_ms = nullptr;
+  if (met && tracker.met_onset()) {
+    const WaitTracker::Onset& o = *tracker.met_onset();
+    const int64_t at = unix_ms_at(o.sample, d_.ring.counter(), rate);
+    met_sample = o.sample;
+    met_unix_ms = at;
+    onset_ms = cond.until == WaitUntil::Live
+                   ? static_cast<int64_t>(o.t_ms)
+                   : at - std::llround(capture_delay_ms) - t0_unix_ms;
+  }
+  json out{{"met", met},
+           {"until", wait_until_name(cond.until)},
+           {"after_ms", elapsed},
+           {"met_sample", met_sample},
+           {"met_unix_ms", met_unix_ms},
+           {"onset_ms", onset_ms},
+           {"hold_ms", cond.hold_ms},
+           {"timeout_s", timeout_s},
+           {"all", cond.all},
+           {"threshold_db", cond.threshold_db},
+           {"min_rms_db", cond.min_rms_db},
+           {"sample", s.sample},
+           {"unix_ms", unix_ms_at(s.sample, d_.ring.counter(), rate)},
+           {"capture_delay_ms", capture_delay_ms},
+           {"resolved", pick.ok() ? resolved_json(sel, pick) : json(nullptr)},
+           {"moved_from", first_inputs && pick.ok() && *first_inputs != pick.inputs
+                              ? json(*first_inputs)
+                              : json(nullptr)},
+           {"channels", chans}};
+  if (sender_left) out["sender_left"] = true;
+  if (cond.until == WaitUntil::Tone) {
+    out["freq_hz"] = cond.freq_hz ? json(*cond.freq_hz) : json(nullptr);
+    out["tol_hz"] = cond.tol_hz;
+  }
+  if (!met) {
+    std::string reason;
+    if (!pick.ok() && !sender_left) {
+      reason = pick.error;
+      out["last_seen"] = last_seen_json(pick.last_seen);
     } else {
-      // Each side by ch_x (a column) or x (a column or a sender); both is a contradiction.
-      const std::string range_msg = sync_range_msg();
-      auto side = [&](const char* ch_key, const char* key, int* out) -> bool {
-        if (req.has_param(ch_key) && req.has_param(key)) {
-          send_error(res, 400, std::string(ch_key) + " and " + key + " name the same input: pass one");
+      // The link explains a timeout only when the wait was about senders: a sender selector,
+      // or nothing but network inputs (an analog DUT hunt has idle NET inputs too).
+      reason = wait_net_reason(cond.until, net_inputs,
+                               sel.by_sender() || net_inputs.size() == eval.size());
+    }
+    if (reason.empty()) {
+      char hold[32];
+      std::snprintf(hold, sizeof hold, "%g", timeout_s);
+      reason = std::string("timed out after ") + hold + " s: " + wait_until_name(cond.until) +
+               " did not hold for " + std::to_string(cond.hold_ms) + " ms on " +
+               (cond.all ? "every" : "any") + " selected input";
+    }
+    out["reason"] = reason;
+  }
+  send_json(res, out);
+}
+
+// "What happened on an input over a span": dropouts, clicks, level steps and, on a test tone,
+// phase slips and distortion, each at its sample, plus the span's level statistics. from=past
+// analyses the last `seconds` of the ring and answers at once; from=now waits for `seconds` to
+// be captured first (at most 60). The analysis is WatchAnalyzer's (genie_watch.h), fed straight
+// from the ring in post-validated chunks. At most kGenieMaxWatches at once (429 beyond). See
+// docs/api.md, "Genie helpers".
+void WebServer::genie_watch(const httplib::Request& req, httplib::Response& res) {
+  using namespace std::chrono;
+  const auto t_req = steady_clock::now();
+  // ---- Parameters -------------------------------------------------------------------------
+  InputSelector sel;
+  if (!parse_selector(req, &sel, res)) return;
+  const std::string from = req.has_param("from") ? req.get_param_value("from") : "past";
+  if (from != "past" && from != "now") return send_error(res, 400, "from must be past or now");
+  const bool now_mode = from == "now";
+  double seconds = kGenieWatchSeconds, block_ms = kGenieWatchBlockMs;
+  WatchParams wp;
+  if (!query_number(req, "seconds", &seconds) || seconds <= 0)
+    return send_error(res, 400, "seconds must be a number > 0");
+  if (!query_number(req, "block_ms", &block_ms) || block_ms < 1 || block_ms > 100)
+    return send_error(res, 400, "block_ms must be 1..100");
+  if (!query_number(req, "silence_db", &wp.silence_db) || wp.silence_db < -150 || wp.silence_db > 0)
+    return send_error(res, 400, "silence_db must be -150..0 (dBFS)");
+  if (!query_number(req, "click_k", &wp.click_k) || wp.click_k < 2 || wp.click_k > 1000)
+    return send_error(res, 400, "click_k must be 2..1000");
+  if (!query_number(req, "resid_dbc", &wp.resid_dbc) || wp.resid_dbc < -200 || wp.resid_dbc > 0)
+    return send_error(res, 400, "resid_dbc must be -200..0 (dB against the tone)");
+  if (!query_number(req, "slip_deg", &wp.slip_deg) || wp.slip_deg <= 0 || wp.slip_deg > 180)
+    return send_error(res, 400, "slip_deg must be > 0 and <= 180");
+  if (!query_number(req, "level_step_db", &wp.level_step_db) || wp.level_step_db <= 0 ||
+      wp.level_step_db > 100)
+    return send_error(res, 400, "level_step_db must be > 0 and <= 100");
+  if (req.has_param("freq_hz"))
+    return send_error(res, 400, "genie/watch takes the expected frequency as expect_hz");
+  const std::string expect = req.has_param("expect_hz") ? req.get_param_value("expect_hz") : "auto";
+  std::vector<double> expect_hz;  // empty: auto or none
+  const double rate = d_.engine.rate();
+  wp.rate = rate;
+  wp.block = std::max(16u, static_cast<unsigned>(std::llround(block_ms * rate / 1000.0)));
+  // A tone needs a whole cycle in a block to be fitted, and must be below Nyquist.
+  const double min_hz = rate / wp.block, max_hz = rate / 2 * 0.95;
+  if (expect != "auto" && expect != "none") {
+    if (!parse_f64_list(expect, &expect_hz) ||
+        std::any_of(expect_hz.begin(), expect_hz.end(),
+                    [&](double f) { return f < min_hz || f > max_hz; })) {
+      char msg[200];
+      std::snprintf(msg, sizeof msg,
+                    "expect_hz is auto, none, or frequencies in Hz, comma-separated, each "
+                    "%.0f..%.0f (one cycle per block_ms up to Nyquist)",
+                    std::ceil(min_hz), std::floor(max_hz));
+      return send_error(res, 400, msg);
+    }
+  }
+
+  InputInfo info0 = input_info();
+  const InputSelection pick = resolve_inputs(sel, info0.layout, info0.net);
+  if (reply_unresolved(res, pick)) return;
+  if (pick.inputs.size() > kGenieWatchMaxInputs)
+    return send_error(res, 400, std::to_string(pick.inputs.size()) + " inputs selected: at most " +
+                                    std::to_string(kGenieWatchMaxInputs) +
+                                    " per watch (narrow it with ch=, device= or kind=)");
+  if (!expect_hz.empty() && expect_hz.size() != 1 && expect_hz.size() != pick.inputs.size())
+    return send_error(res, 400, "expect_hz has " + std::to_string(expect_hz.size()) + " values for " +
+                                    std::to_string(pick.inputs.size()) +
+                                    " channels: give one for all or one per channel, in order");
+
+  // The span: never nearer than kGenieWatchMarginS to the ring's oldest sample, so it is still
+  // there while it is read.
+  const double ring_s = static_cast<double>(d_.ring.span()) / rate;
+  const double max_s = std::floor((now_mode ? std::min(kGenieWatchNowMaxS, ring_s - kGenieWatchMarginS)
+                                            : ring_s - kGenieWatchMarginS) * 10) / 10;
+  if (seconds > max_s) {
+    char msg[160];
+    std::snprintf(msg, sizeof msg, "seconds must be at most %.1f for from=%s (the ring holds %.1f s)",
+                  max_s, from.c_str(), ring_s);
+    return send_error(res, 400, msg);
+  }
+  const uint64_t len = static_cast<uint64_t>(std::llround(seconds * rate));
+  if (len < wp.block) return send_error(res, 400, "seconds is shorter than one block");
+
+  const StreamSlot slot(genie_watches_, kGenieMaxWatches, "genie/watch");
+  if (!slot.acquired()) {
+    return send_error(res, 429,
+                      "already " + std::to_string(kGenieMaxWatches) +
+                          " genie/watch requests running: retry when one has answered");
+  }
+
+  // ---- The span ---------------------------------------------------------------------------
+  uint64_t start = 0;
+  std::vector<NetChannelStatus> net0;
+  const EngineStats es0 = d_.engine.stats();
+  const uint32_t gen0 = es0.generation;
+  // from=past: whether a seam (an xrun, a capture-axis move) lies inside the span, from where
+  // the last one was — read before the head, so it is at or before the span's end.
+  bool seam_in_past = false;
+  if (!now_mode) {
+    const uint64_t head = d_.ring.counter();
+    if (head < len) {
+      char msg[120];
+      std::snprintf(msg, sizeof msg, "the ring holds only %.1f s so far", head / rate);
+      return send_error(res, 400, msg);
+    }
+    start = head - len;
+    seam_in_past = es0.generation_at > start && es0.generation_at < head;
+  } else {
+    start = d_.ring.counter();
+    net0 = info0.net;
+    // A stalled engine (a card that cannot be reopened) never gets there: give up 5 s late.
+    const auto deadline = steady_clock::now() + milliseconds(static_cast<int64_t>(seconds * 1000)) +
+                          std::chrono::seconds(5);
+    while (d_.ring.counter() < start + len) {
+      if (!running_.load()) return send_error(res, 503, "the daemon is shutting down");
+      if (req.is_connection_closed()) return;
+      if (steady_clock::now() > deadline)
+        return send_error(res, 503,
+                          "the engine is not advancing: " +
+                              std::to_string(d_.ring.counter() - start) + " of " +
+                              std::to_string(len) +
+                              " samples captured (see /api/state engine.last_error)");
+      const uint64_t left = start + len - d_.ring.counter();
+      std::this_thread::sleep_for(milliseconds(std::clamp<uint64_t>(
+          static_cast<uint64_t>(1000.0 * static_cast<double>(left) / rate) + 1, 1, 100)));
+    }
+  }
+  const uint32_t gen1 = d_.engine.stats().generation;
+  const InputInfo info = input_info();  // who is on each input now, at the span's end
+
+  // expect_hz per input: given, or auto from the tone detector now (the span's end).
+  const AnalysisSnapshot snap = d_.analysis.snapshot();
+  const size_t ni = pick.inputs.size();
+  std::vector<WatchAnalyzer> an;
+  std::vector<std::string> tone_note(ni), tone_src(ni);
+  an.reserve(ni);
+  for (size_t k = 0; k < ni; ++k) {
+    const unsigned c = pick.inputs[k];
+    WatchParams p = wp;
+    if (!expect_hz.empty()) {
+      p.tone_hz = expect_hz.size() == 1 ? expect_hz[0] : expect_hz[k];
+      tone_src[k] = "expect_hz";
+    } else if (expect == "auto") {
+      const ToneMetrics& t = snap.tone[c];
+      if (!t.valid) {
+        const char* why = tone_reason_name(t.reason);
+        tone_note[k] = std::string("auto: no valid tone at the span's end") +
+                       (why ? std::string(" (") + why + ")" : "");
+      } else if (t.freq_hz < min_hz || t.freq_hz > max_hz) {
+        char msg[120];
+        std::snprintf(msg, sizeof msg, "auto: the tone (%.1f Hz) is below one cycle per block: raise block_ms",
+                      t.freq_hz);
+        tone_note[k] = msg;
+      } else {
+        p.tone_hz = t.freq_hz;
+        tone_src[k] = "analysis";
+      }
+    }
+    an.emplace_back(p);
+  }
+
+  // ---- The analysis: every selected column out of each post-validated chunk ---------------
+  const auto t_an = steady_clock::now();
+  const unsigned total = d_.ring.channels();
+  std::vector<float> buf(kGenieWatchChunkFrames * total), col(kGenieWatchChunkFrames);
+  bool incomplete = false;
+  std::string reason;
+  uint64_t analysed = 0;
+  for (uint64_t off = 0; off < len;) {
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(kGenieWatchChunkFrames, len - off));
+    if (!d_.ring.read_interleaved(start + off, n, buf.data())) {
+      incomplete = true;
+      char msg[160];
+      std::snprintf(msg, sizeof msg,
+                    "ring overwritten at sample %llu: the span left the ring while it was read; "
+                    "%.2f s of %.2f analysed",
+                    static_cast<unsigned long long>(start + off), off / rate, len / rate);
+      reason = msg;
+      break;
+    }
+    for (size_t k = 0; k < ni; ++k) {
+      const unsigned c = pick.inputs[k];
+      for (size_t i = 0; i < n; ++i) col[i] = buf[i * total + c];
+      an[k].feed(col.data(), n);
+    }
+    off += n;
+    analysed = off;
+  }
+  std::vector<WatchChannelResult> results;
+  results.reserve(ni);
+  for (size_t k = 0; k < ni; ++k) {
+    const unsigned c = pick.inputs[k];
+    results.push_back(an[k].finish([this, start, c](uint64_t off, size_t n, float* out) {
+      return d_.ring.read_channel(start + off, n, c, out);
+    }));
+  }
+  const auto t_done = steady_clock::now();
+
+  // ---- The reply --------------------------------------------------------------------------
+  const uint64_t head = d_.ring.counter();
+  // To `per` steps per unit (100: 0.01), as the nearest double prints: 440.001, not 440.00100000000003.
+  auto rnd = [](double v, double per) { return std::round(v * per) / per; };
+  auto opt = [&](const std::optional<double>& v, double q) {
+    return v ? json(rnd(*v, q)) : json(nullptr);
+  };
+  std::vector<WatchChannelEvents> evs;
+  json chans = json::array();
+  for (size_t k = 0; k < ni; ++k) {
+    const unsigned c = pick.inputs[k];
+    const WatchChannelResult& r = results[k];
+    const NetChannelStatus* n = info.net_status(c);
+    // One sender's run of channels shares its holes: events merge across its members.
+    const int group = n && !n->state.empty() && n->stream_count > 1
+                          ? static_cast<int>(n->channel + 1 - n->stream_index)
+                          : -1;
+    evs.push_back({c, group, &r.events});
+    json counts = json::object();
+    for (size_t i = 0; i < kWatchKinds; ++i)
+      counts[watch_kind_name(static_cast<WatchKind>(i))] = r.counts[i];
+    json tone = nullptr;
+    if (r.tone) {
+      const WatchToneStats& t = *r.tone;
+      tone = {{"expect_hz", rnd(t.expect_hz, 1000)},
+              {"source", tone_src[k]},
+              {"blocks", t.blocks},
+              {"bad_blocks", t.bad_blocks},
+              {"freq_hz_median", opt(t.freq_hz_median, 1000)},
+              {"freq_hz_min", opt(t.freq_hz_min, 1000)},
+              {"freq_hz_max", opt(t.freq_hz_max, 1000)},
+              {"thd_n_pct_median", opt(t.thd_n_pct_median, 10000)},
+              {"thd_n_pct_max", opt(t.thd_n_pct_max, 10000)},
+              {"resid_dbc_median", opt(t.resid_dbc_median, 100)},
+              {"resid_dbc_max", opt(t.resid_dbc_max, 100)}};
+    }
+    json link = nullptr;
+    if (now_mode && n && info.layout.is_net(c)) {
+      const unsigned nc = c - info.layout.net_base();
+      if (nc < net0.size()) {
+        const NetChannelStatus& a = net0[nc];
+        auto delta = [](uint64_t x0, uint64_t x1) { return x1 >= x0 ? x1 - x0 : x1; };
+        link = {{"underruns", delta(a.underruns, n->underruns)},
+                {"underrun_events", delta(a.underrun_events, n->underrun_events)},
+                {"late_drops", delta(a.late_drops, n->late_drops)},
+                {"range_drops", delta(a.range_drops, n->range_drops)},
+                {"resyncs", delta(a.resyncs, n->resyncs)},
+                {"reconnects", delta(a.connects, n->connects)},
+                // A sender that only left is `state`, not someone else.
+                {"device_changed", !n->device.empty() && a.device != n->device},
+                {"state", n->state},
+                {"frames_per_s", n->frames_per_s ? json(rnd(*n->frames_per_s, 10)) : json(nullptr)}};
+      }
+    }
+    json j{{"ch", c}};
+    j.update(info.genie_json(c));
+    j.update({{"sound_pct", rnd(r.sound_pct, 100)},
+              {"silent_s", rnd(r.silent_s, 1000)},
+              {"rms_db",
+               {{"min", rnd(r.rms_db_min, 100)},
+                {"p10", rnd(r.rms_db_p10, 100)},
+                {"median", rnd(r.rms_db_median, 100)},
+                {"max", rnd(r.rms_db_max, 100)}}},
+              {"peak_max_db", rnd(r.peak_max_db, 100)},
+              {"clipped_samples", r.clipped_samples},
+              {"counts", counts},
+              {"tone", tone},
+              {"tone_note", tone_note[k].empty() ? json(nullptr) : json(tone_note[k])},
+              {"link", link}});
+    chans.push_back(std::move(j));
+  }
+  const auto merged = merge_watch_events(
+      evs, static_cast<uint64_t>(std::llround(kGenieWatchMergeMs * rate / 1000.0)));
+  json events = json::array();
+  for (size_t i = 0; i < merged.size() && i < kGenieWatchMaxEvents; ++i) {
+    const WatchEvent& e = merged[i].ev;
+    const uint64_t sample = start + e.offset;
+    json labels = json::array();
+    for (unsigned c : merged[i].ch) labels.push_back(info.label(c));
+    json j{{"kind", watch_kind_name(e.kind)},
+           {"ch", merged[i].ch},
+           {"labels", labels},
+           {"sample", sample},
+           {"t_s", rnd(static_cast<double>(e.offset) / rate, 10000)},
+           {"t_ago_s", rnd(static_cast<double>(head - sample) / rate, 1000)},
+           {"len_ms", rnd(1000.0 * static_cast<double>(e.len) / rate, 1000)}};
+    if (e.slip_samples) {
+      j["slip_samples"] = rnd(*e.slip_samples, 100);
+      j["slip_deg"] = rnd(*e.slip_deg, 10);
+    }
+    if (e.from_db) {
+      j["from_db"] = rnd(*e.from_db, 100);
+      j["to_db"] = rnd(*e.to_db, 100);
+    }
+    if (e.level_db) j["level_db"] = rnd(*e.level_db, 100);
+    if (e.resid_dbc) j["resid_dbc"] = rnd(*e.resid_dbc, 100);
+    if (e.kind == WatchKind::Gap) j["zeros"] = e.zeros;
+    if (e.click) j["click"] = true;
+    events.push_back(std::move(j));
+  }
+  bool truncated = merged.size() > kGenieWatchMaxEvents;
+  for (const WatchChannelResult& r : results) truncated |= r.events_truncated;
+
+  json out{{"from", from},
+           {"seconds", rnd(static_cast<double>(len) / rate, 10000)},
+           {"start_sample", start},
+           {"len", len},
+           {"analysed", analysed},
+           {"rate", rate},
+           {"block_ms", rnd(1000.0 * wp.block / rate, 1000)},
+           {"unix_ms_start", unix_ms_at(start, head, rate)},
+           {"t_ago_s_start", rnd(static_cast<double>(head - start) / rate, 1000)},
+           {"capture_delay_ms", rate > 0 ? 1000.0 * d_.ctl.capture_delay.load() / rate : 0.0},
+           {"generation", gen1},
+           {"generation_changed", now_mode ? gen1 != gen0 : seam_in_past},
+           {"incomplete", incomplete},
+           {"reason", incomplete ? json(reason) : json(nullptr)},
+           {"elapsed_ms", duration_cast<milliseconds>(t_done - t_req).count()},
+           {"analysis_ms", duration_cast<milliseconds>(t_done - t_an).count()},
+           {"params",
+            {{"silence_db", wp.silence_db},
+             {"click_k", wp.click_k},
+             {"expect_hz", expect_hz.empty() ? json(expect) : json(expect_hz)},
+             {"resid_dbc", wp.resid_dbc},
+             {"slip_deg", wp.slip_deg},
+             {"level_step_db", wp.level_step_db}}},
+           {"resolved", resolved_json(sel, pick)},
+           {"channels", chans},
+           {"events", events},
+           {"events_truncated", truncated}};
+  send_json(res, out);
+}
+
+// "Measure delay/sync between two inputs." A GET, so it runs straight from a browser address
+// bar. Every query param is optional:
+//   ch_a, ch_b       the pair by ring column; a=, b= the same by column or by sender
+//                    ("<device>[/<stream>]", its first channel); device=/stream= alone = the L
+//                    and R of that sender's run. Default: the first two inputs playing now.
+//   cur_x, cur_y     two sample indices bracketing ONE window to measure
+//   mode             pings (every ping marker), sliding (windows over the whole snapshot, for
+//                    music or any DUT-played content), auto (pings when >= 3 arrive, else sliding)
+//   win, step, min_confidence   the sliding windows; since / since_ms_ago  only audio after it
+// Freeze handling follows intent: if the capture is already frozen (you sent POST
+// /api/capture/freeze) it measures on that snapshot and leaves it frozen; otherwise it freezes,
+// measures and unfreezes. A positive lag means the signal arrives later on ch_b. A measurement
+// that finds nothing is a 200 with ok:false and a reason, never an empty summary to guess at.
+void WebServer::genie_sync(const httplib::Request& req, httplib::Response& res) {
+  // The snapshot was resumed or replaced (the console's Analyze/Resume, POST
+  // /api/capture/resume) while this call read it: its readings would mix two snapshots or none.
+  auto send_snapshot_lost = [](httplib::Response& r) {
+    send_error(r, 410, std::string(CaptureStore::kSnapshotLost) +
+                           " during the measurement (Analyze/Resume, or capture/freeze/resume): "
+                           "ask again");
+  };
+  // ---- Parameters -------------------------------------------------------------------------
+  const std::string mode = req.has_param("mode") ? req.get_param_value("mode") : "auto";
+  if (mode != "auto" && mode != "pings" && mode != "sliding")
+    return send_error(res, 400, "mode must be auto, pings or sliding");
+  const double rate = d_.engine.rate();
+  uint64_t win = sliding_default_window(rate), step = 0, since = 0;
+  if (!query_uint(req, "win", &win) || win < kSyncMinWindow || win > kXcorrMaxLen)
+    return send_error(res, 400, "win must be " + std::to_string(kSyncMinWindow) + ".." +
+                                    std::to_string(kXcorrMaxLen) + " samples");
+  step = win;
+  if (!query_uint(req, "step", &step) || step < 1)
+    return send_error(res, 400, "step must be a number of samples >= 1");
+  double min_conf = kSyncMinConfidence, since_ms_ago = -1.0;
+  if (!query_number(req, "min_confidence", &min_conf) || min_conf < 0)
+    return send_error(res, 400, "min_confidence must be a number >= 0");
+  if (req.has_param("since") && req.has_param("since_ms_ago"))
+    return send_error(res, 400, "since and since_ms_ago are two ways to say one thing: pass one");
+  if (!query_uint(req, "since", &since))
+    return send_error(res, 400, "since must be a sample index");
+  if (!query_number(req, "since_ms_ago", &since_ms_ago) ||
+      (req.has_param("since_ms_ago") && since_ms_ago < 0))
+    return send_error(res, 400, "since_ms_ago must be a number of ms >= 0");
+
+  // ---- The pair -----------------------------------------------------------------------------
+  const InputInfo info = input_info();
+  InputSelector run_sel;
+  if (!parse_selector(req, &run_sel, res)) return;
+  if (!run_sel.ch.empty() || run_sel.stream_index || run_sel.kind)
+    return send_error(res, 400,
+                      "genie/sync takes its pair as ch_a/ch_b, a/b or device/stream "
+                      "(not ch, stream_index or kind)");
+  const unsigned total = channels().total();
+  int a = -1, b = -1;
+  json resolved = nullptr;
+  if (run_sel.by_sender()) {
+    // device=/stream=: the left and right of that sender's run.
+    for (const char* k : {"ch_a", "ch_b", "a", "b"})
+      if (req.has_param(k))
+        return send_error(res, 400, std::string("device/stream measures the L/R of one sender: ") +
+                                        "pass it without " + k);
+    const InputSelection s = resolve_inputs(run_sel, info.layout, info.net);
+    if (!s.ok()) return send_selection_error(res, s);
+    const SelectedRun& run = s.runs.front();
+    if (run.inputs.size() < 2) {
+      return send_error(res, 400, "the sender on " + info.label(run.inputs.front()) +
+                                      " has one channel: pass a= and b= to pair it with another");
+    }
+    a = static_cast<int>(run.inputs[0]);
+    b = static_cast<int>(run.inputs[1]);
+    resolved = resolved_json(run_sel, s);
+  } else {
+    // Each side by ch_x (a column) or x (a column or a sender); both is a contradiction.
+    const std::string range_msg = sync_range_msg();
+    auto side = [&](const char* ch_key, const char* key, int* out) -> bool {
+      if (req.has_param(ch_key) && req.has_param(key)) {
+        send_error(res, 400, std::string(ch_key) + " and " + key + " name the same input: pass one");
+        return false;
+      }
+      if (req.has_param(ch_key)) {
+        uint64_t v = 0;
+        if (!query_uint(req, ch_key, &v) || v >= total) {
+          send_error(res, 400, range_msg);
           return false;
         }
-        if (req.has_param(ch_key)) {
-          uint64_t v = 0;
-          if (!query_uint(req, ch_key, &v) || v >= total) {
-            send_error(res, 400, range_msg);
-            return false;
-          }
-          *out = static_cast<int>(v);
-          return true;
-        }
-        if (!req.has_param(key)) return true;
-        InputSelector sel;
-        std::string err;
-        if (!parse_sync_side(req.get_param_value(key), total, &sel, &err)) {
-          send_error(res, 400, std::string(key) + ": " + err);
-          return false;
-        }
-        if (!sel.ch.empty()) {
-          *out = static_cast<int>(sel.ch.front());
-          return true;
-        }
-        InputSelection s = resolve_inputs(sel, info.layout, info.net);
-        if (!s.ok()) {
-          s.error = std::string(key) + ": " + s.error;
-          send_selection_error(res, s);
-          return false;
-        }
-        *out = static_cast<int>(s.inputs.front());
+        *out = static_cast<int>(v);
         return true;
-      };
-      if (!side("ch_a", "a", &a) || !side("ch_b", "b", &b)) return;
-
-      // Default candidates: the inputs playing now first (genie/sound's `playing`), then the rest
-      // whose held peak reads sound — a ping every few seconds can fall between 100 ms windows,
-      // and an idle analog input's noise floor must not beat a real signal to ch_a.
-      const AnalysisSnapshot as = d_.analysis.snapshot();
-      std::vector<unsigned> sounding;
-      for (unsigned ch = 0; ch < total; ++ch) {
-        const ChannelMeters& m = as.meters[ch];
-        if (m.peak_now_db > kGenieSoundThresholdDb && m.rms_db > kGeniePlayingRmsDb)
-          sounding.push_back(ch);
       }
-      for (unsigned ch = 0; ch < total; ++ch) {
-        if (as.meters[ch].peak_db > kGenieSoundThresholdDb &&
-            std::find(sounding.begin(), sounding.end(), ch) == sounding.end())
-          sounding.push_back(ch);
+      if (!req.has_param(key)) return true;
+      InputSelector sel;
+      std::string err;
+      if (!parse_sync_side(req.get_param_value(key), total, &sel, &err)) {
+        send_error(res, 400, std::string(key) + ": " + err);
+        return false;
       }
-      auto fill = [&](int* out, int other) {
-        for (const unsigned ch : sounding) {
-          if (*out >= 0) return;
-          if (static_cast<int>(ch) != other) *out = static_cast<int>(ch);
-        }
-      };
-      fill(&a, b);
-      fill(&b, a);
-      if (a < 0 || b < 0) return send_error(res, 400, "need two inputs with sound, or pass ch_a and ch_b");
-    }
-
-    // Who each side is: enough to report it by name without another call.
-    auto side_json = [&](unsigned c) {
-      const NetChannelStatus* n = info.net_status(c);
-      return json{{"ch", c},
-                  {"label", info.label(c)},
-                  {"name", info.name(c)},
-                  {"kind", info.kind(c)},
-                  {"device", n ? json(n->device) : json(nullptr)},
-                  {"stream", n ? json(n->stream) : json(nullptr)},
-                  {"stream_index", n ? json(n->stream_index) : json(nullptr)}};
+      if (!sel.ch.empty()) {
+        *out = static_cast<int>(sel.ch.front());
+        return true;
+      }
+      InputSelection s = resolve_inputs(sel, info.layout, info.net);
+      if (!s.ok()) {
+        s.error = std::string(key) + ": " + s.error;
+        send_selection_error(res, s);
+        return false;
+      }
+      *out = static_cast<int>(s.inputs.front());
+      return true;
     };
+    if (!side("ch_a", "a", &a) || !side("ch_b", "b", &b)) return;
 
-    // One sync at a time: a second call that joined the first's freeze would lose it when the
-    // first resumes. The console's Analyze/Resume can still replace the snapshot meanwhile;
-    // every read below is pinned to `cs`, and a measurement that lost it is a 410.
-    std::unique_lock<std::timed_mutex> serial(sync_m_, std::defer_lock);
-    if (!serial.try_lock_for(std::chrono::seconds(kSyncWaitS)))
-      return send_error(res, 429, "another genie/sync is still measuring: retry in a moment");
-    // Keep an existing freeze; otherwise freeze for this call only.
-    const CaptureStatus pre = d_.capture.status();
-    const bool was_frozen = pre.frozen;
-    const CaptureStatus cs = was_frozen ? pre : d_.capture.freeze(d_.engine.stats().generation, d_.ctl.ping_log.recent());
-    if (!cs.frozen) return send_error(res, 503, "not enough captured audio to freeze yet");
-
-    const double c = 343.0;  // speed of sound, m/s
-    // Each side's Denoise weighting (a microphone), unless denoise=0 turns it off for this call.
-    // `denoise` toggles the analysis weighting only; the ring is denoised either way.
-    const bool dn = !req.has_param("denoise") || req.get_param_value("denoise") != "0";
-    const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
-    const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;
-    json out{{"ch_a", a}, {"ch_b", b}, {"a", side_json(a)}, {"b", side_json(b)},
-             {"frozen", was_frozen}, {"denoised", da > 0.0f || db > 0.0f}};
-    if (!resolved.is_null()) out["resolved"] = resolved;
-
-    // Two cursors -> one window between them.
-    if (req.has_param("cur_x") && req.has_param("cur_y")) {
-      const uint64_t x = query_u64(req, "cur_x", 0), y = query_u64(req, "cur_y", 0);
-      const uint64_t start = std::min(x, y), len = std::max(x, y) - std::min(x, y);
-      const XcorrResult r = d_.capture.xcorr(a, b, start, len, cs.freeze_sample, da, db);
-      if (r.error == CaptureStore::kSnapshotLost) return send_snapshot_lost(res);
-      if (!was_frozen) d_.capture.resume();
-      // A silent channel is a measurement that found nothing; a bad window is the caller's error.
-      if (!r.ok && r.error != "one of the channels is silent") return send_error(res, 400, r.error);
-      out.update({{"ok", r.ok}, {"reason", r.ok ? json(nullptr) : json(r.error)},
-                  {"start", start}, {"len", len}});
-      if (!r.ok) return send_json(res, out);
-      out.update({{"lag_samples", r.lag_samples},
-                  {"lag_ms", r.lag_ms},
-                  {"lag_m", r.lag_ms * c / 1000.0},
-                  {"confidence", r.confidence},
-                  {"peak", r.peak}});
-      return send_json(res, out);
+    // Default candidates: the inputs playing now first (genie/sound's `playing`), then the rest
+    // whose held peak reads sound — a ping every few seconds can fall between 100 ms windows,
+    // and an idle analog input's noise floor must not beat a real signal to ch_a.
+    const AnalysisSnapshot as = d_.analysis.snapshot();
+    std::vector<unsigned> sounding;
+    for (unsigned ch = 0; ch < total; ++ch) {
+      const ChannelMeters& m = as.meters[ch];
+      if (m.peak_now_db > kGenieSoundThresholdDb && m.rms_db > kGeniePlayingRmsDb)
+        sounding.push_back(ch);
     }
-
-    const uint64_t snap_end = cs.valid_start + cs.valid_len;
-    const bool has_since = req.has_param("since") || req.has_param("since_ms_ago");
-    if (since_ms_ago >= 0) {
-      const uint64_t back = static_cast<uint64_t>(std::llround(since_ms_ago * rate / 1000.0));
-      since = snap_end > back ? snap_end - back : 0;
+    for (unsigned ch = 0; ch < total; ++ch) {
+      if (as.meters[ch].peak_db > kGenieSoundThresholdDb &&
+          std::find(sounding.begin(), sounding.end(), ch) == sounding.end())
+        sounding.push_back(ch);
     }
-    const uint64_t begin = std::max(cs.valid_start, since);
-    const std::string after = has_since ? " after since" : "";
-
-    struct Run {
-      json meas = json::array();
-      std::vector<SyncMeasurement> good;
-      std::string reason;  // set when good is empty
-      size_t skipped = 0;  // measurements entries carrying `skipped`
+    auto fill = [&](int* out, int other) {
+      for (const unsigned ch : sounding) {
+        if (*out >= 0) return;
+        if (static_cast<int>(ch) != other) *out = static_cast<int>(ch);
+      }
     };
-    size_t n_markers = 0, n_no_arrival = 0, n_windows = 0, n_quiet = 0;
-    const std::string pair_name = "ch " + std::to_string(a) + "/" + std::to_string(b);
+    fill(&a, b);
+    fill(&b, a);
+    if (a < 0 || b < 0) return send_error(res, 400, "need two inputs with sound, or pass ch_a and ch_b");
+  }
 
-    // Whether anything plays the ping now: an engine output, or a channel of an enabled sink's
-    // layout, whose source is the ping generator. Its markers are logged either way, so without
-    // this a sync over music would blame "no_arrival" pings nobody was sent.
-    bool ping_routed = false;
-    for (unsigned o = 0; o < channels().outputs; ++o)
-      ping_routed |= routes_gen(d_.ctl.outputs[o], GenId::Ping);
-    for (unsigned k = 0; k < kMaxSinks; ++k) {
-      const SinkControl& sc = d_.ctl.sinks[k];
-      if (!sc.enabled.load(std::memory_order_relaxed)) continue;
-      const unsigned speakers = sink_layout_info(sink_layout(sc)).speakers;
-      for (unsigned c = 0; c < speakers; ++c) ping_routed |= routes_gen(sc.outputs[c], GenId::Ping);
-    }
+  // Who each side is: enough to report it by name without another call.
+  auto side_json = [&](unsigned c) {
+    const NetChannelStatus* n = info.net_status(c);
+    return json{{"ch", c},
+                {"label", info.label(c)},
+                {"name", info.name(c)},
+                {"kind", info.kind(c)},
+                {"device", n ? json(n->device) : json(nullptr)},
+                {"stream", n ? json(n->stream) : json(nullptr)},
+                {"stream_index", n ? json(n->stream_index) : json(nullptr)}};
+  };
 
-    // Every ping marker in the frozen buffer. Bracket each ping the way the console's Scope
-    // auto-measure does (app.js labelablePings): the window runs from this emission up to just
-    // before the next, so it holds exactly one ping *arrival* wherever the loopback delay lands
-    // it. A fixed window centred on the emission would miss the arrival once loopback exceeds it —
-    // the cause of the large bogus lags a narrow window reports.
-    auto run_pings = [&] {
-      Run p;
-      const auto pings = known_pings(d_.ctl.ping_log, d_.capture);  // chronological
-      const uint64_t interval =
-          static_cast<uint64_t>(std::llround(d_.ctl.ping.interval_s.load() * rate));
-      for (size_t i = 0; i < pings.size(); ++i) {
-        const uint64_t sample = pings[i].sample;
-        json e{{"center", sample}, {"variant", ping_name(static_cast<PingVariant>(pings[i].variant))}};
-        auto skip = [&](const std::string& why) {
-          e["skipped"] = why;
-          ++p.skipped;
-          p.meas.push_back(e);
-        };
-        if (sample < cs.valid_start || sample >= snap_end) {
-          skip("outside buffer");
-          continue;
-        }
-        if (sample < begin) {
-          skip("before since");
-          continue;
-        }
-        ++n_markers;
-        const uint64_t gap = (i + 1 < pings.size()) ? pings[i + 1].sample - sample : interval;
-        const uint64_t natural = std::min<uint64_t>(
-            std::max<uint64_t>(1024, gap > kPingWinGuard ? gap - kPingWinGuard : 1024), kXcorrMaxLen);
-        const uint64_t room = snap_end - sample;
-        if (room < std::min<uint64_t>(natural, kPingMinWindow)) {
-          skip("too near buffer end");
-          continue;
-        }
-        const uint64_t len = std::min(natural, room);
-        const XcorrResult r = d_.capture.xcorr(a, b, sample, len, cs.freeze_sample, da, db);
-        if (!r.ok) {
-          skip(r.error);
-          continue;
-        }
-        e.update({{"start", sample},
-                  {"len", len},
-                  {"lag_samples", r.lag_samples},
-                  {"lag_ms", r.lag_ms},
-                  {"lag_m", r.lag_ms * c / 1000.0},
-                  {"confidence", r.confidence},
-                  {"peak", r.peak}});
-        // Below the peak floor the correlation is noise, not a captured arrival on this pair —
-        // flag it and keep it out of the summary (the console shows these as a dash).
-        if (r.peak < kPingMinPeak) {
-          e["no_arrival"] = true;
-          ++n_no_arrival;
-        } else {
-          p.good.push_back({r.lag_samples, r.confidence});
-        }
-        p.meas.push_back(e);
-      }
-      if (n_markers == 0) {
-        p.reason = "no ping markers in the snapshot" + after + " (ping generator off?)";
-      } else if (p.good.empty() && n_no_arrival == n_markers) {
-        p.reason = "all " + std::to_string(n_no_arrival) + " pings no_arrival on " + pair_name +
-                   (ping_routed ? ": check routing" : ": the ping is routed to no output or sink");
-      } else if (p.good.empty()) {
-        p.reason = "no ping arrived on " + pair_name + " (" + std::to_string(n_no_arrival) +
-                   " no_arrival, " + std::to_string(n_markers - n_no_arrival) +
-                   " skipped near the buffer end or refused)";
-      }
-      return p;
-    };
+  // One sync at a time: a second call that joined the first's freeze would lose it when the
+  // first resumes. The console's Analyze/Resume can still replace the snapshot meanwhile;
+  // every read below is pinned to `cs`, and a measurement that lost it is a 410.
+  std::unique_lock<std::timed_mutex> serial(sync_m_, std::defer_lock);
+  if (!serial.try_lock_for(std::chrono::seconds(kSyncWaitS)))
+    return send_error(res, 429, "another genie/sync is still measuring: retry in a moment");
+  // Keep an existing freeze; otherwise freeze for this call only.
+  const CaptureStatus pre = d_.capture.status();
+  const bool was_frozen = pre.frozen;
+  const CaptureStatus cs = was_frozen ? pre : d_.capture.freeze(d_.engine.stats().generation, d_.ctl.ping_log.recent());
+  if (!cs.frozen) return send_error(res, 503, "not enough captured audio to freeze yet");
 
-    // Windows over the whole snapshot (from since): any content both channels carry, not only
-    // the tester's pings. A window with either channel quiet is skipped unmeasured; a measured one
-    // counts when its correlation is unambiguous (confidence) and real (peak).
-    auto run_sliding = [&] {
-      Run s;
-      const std::vector<uint64_t> starts =
-          sliding_window_starts(begin, snap_end, win, step, kSyncMaxWindows);
-      n_windows = starts.size();
-      size_t quiet_a = 0, quiet_b = 0;
-      for (const uint64_t start : starts) {
-        double ra = -120.0, rb = -120.0;
-        // False only when the snapshot went away (the windows lie inside it): never "quiet".
-        if (!d_.capture.rms_db(a, start, win, &ra, cs.freeze_sample) ||
-            !d_.capture.rms_db(b, start, win, &rb, cs.freeze_sample))
-          break;
-        if (ra < kSyncQuietDb) ++quiet_a;
-        if (rb < kSyncQuietDb) ++quiet_b;
-        if (ra < kSyncQuietDb || rb < kSyncQuietDb) {
-          ++n_quiet;
-          continue;
-        }
-        const XcorrResult r = d_.capture.xcorr(a, b, start, win, cs.freeze_sample, da, db);
-        if (!r.ok) {
-          ++s.skipped;
-          s.meas.push_back({{"start", start}, {"len", win}, {"skipped", r.error}});
-          continue;
-        }
-        const bool kept = r.confidence >= min_conf && r.peak >= kPingMinPeak;
-        s.meas.push_back({{"start", start},
-                          {"len", win},
-                          {"lag_samples", r.lag_samples},
-                          {"lag_ms", r.lag_ms},
-                          {"confidence", r.confidence},
-                          {"peak", r.peak},
-                          {"kept", kept}});
-        if (kept) s.good.push_back({r.lag_samples, r.confidence});
-      }
-      const size_t n = starts.size();
-      if (n == 0) {
-        s.reason = "snapshot" + after + " shorter than one window (" +
-                   std::to_string(snap_end > begin ? snap_end - begin : 0) + " < " +
-                   std::to_string(win) + " samples)";
-      } else if (n_quiet == n && quiet_a == n && quiet_b == n) {
-        s.reason = "both channels silent (RMS below " + std::to_string(int(kSyncQuietDb)) + " dB)";
-      } else if (n_quiet == n && (quiet_a == n || quiet_b == n)) {
-        s.reason = std::string(quiet_a == n ? "ch_a" : "ch_b") + " (" +
-                   info.label(quiet_a == n ? a : b) + ") silent (RMS below " +
-                   std::to_string(int(kSyncQuietDb)) + " dB)";
-      } else if (n_quiet == n) {
-        s.reason = "the two channels are never loud in the same window";
-      } else if (s.good.empty()) {
-        s.reason = "no window correlated with confidence >= " + json(min_conf).dump() +
-                   " (unrelated signals, or a steady tone)";
-      }
-      return s;
-    };
+  // Each side's Denoise weighting (a microphone), unless denoise=0 turns it off for this call.
+  // `denoise` toggles the analysis weighting only; the ring is denoised either way.
+  const bool dn = !req.has_param("denoise") || req.get_param_value("denoise") != "0";
+  const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
+  const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;
+  json out{{"ch_a", a}, {"ch_b", b}, {"a", side_json(a)}, {"b", side_json(b)},
+           {"frozen", was_frozen}, {"denoised", da > 0.0f || db > 0.0f}};
+  if (!resolved.is_null()) out["resolved"] = resolved;
 
-    Run r;
-    std::string mode_used = mode;
-    if (mode == "pings") {
-      r = run_pings();
-    } else if (mode == "sliding") {
-      r = run_sliding();
-    } else {
-      r = run_pings();
-      mode_used = "pings";
-      // Ping markers are logged whether or not the ping is routed anywhere, and a 1 s window of
-      // music still "arrives" (peak) without a ping in it: only unambiguous readings count as the
-      // pair carrying the pings. Music correlates at confidence ~1.1 over a ping window; a ping
-      // reads hundreds; noise reads ~5 and is measured right either way.
-      const size_t clean = static_cast<size_t>(std::count_if(
-          r.good.begin(), r.good.end(), [&](const SyncMeasurement& m) { return m.confidence >= min_conf; }));
-      if (clean < kSyncAutoMinPings) {
-        Run s = run_sliding();
-        if (!s.good.empty() || clean == 0) {
-          // What the pings found, only when something plays them: a sync over music with the
-          // ping routed nowhere has its markers logged all the same, and "all N pings no_arrival"
-          // would send the caller to check a routing nobody asked for.
-          if (s.good.empty() && ping_routed) {
-            if (r.reason.empty())  // pings arrived, but none unambiguous
-              r.reason = std::to_string(r.good.size()) + " arrived on " + pair_name +
-                         ", none with confidence >= " + json(min_conf).dump();
-            s.reason += "; pings: " + r.reason;
-          }
-          r = std::move(s);
-          mode_used = "sliding";
-        } else {
-          // Sliding found nothing, 1-2 clean pings did: they are the answer, and only they.
-          r.good.erase(std::remove_if(r.good.begin(), r.good.end(),
-                                      [&](const SyncMeasurement& m) { return m.confidence < min_conf; }),
-                       r.good.end());
-        }
-      }
-    }
-    // Pinned reads fail only once the snapshot is no longer `cs`, and it never comes back: so
-    // this one check says whether every reading above came from it.
-    const CaptureStatus post = d_.capture.status();
-    if (!post.frozen || post.freeze_sample != cs.freeze_sample) return send_snapshot_lost(res);
+  // Two cursors -> one window between them.
+  if (req.has_param("cur_x") && req.has_param("cur_y")) {
+    uint64_t x = 0, y = 0;
+    if (!query_uint(req, "cur_x", &x) || !query_uint(req, "cur_y", &y))
+      return send_error(res, 400, "cur_x and cur_y must be sample numbers");
+    const uint64_t start = std::min(x, y), len = std::max(x, y) - std::min(x, y);
+    const XcorrResult r = d_.capture.xcorr(a, b, start, len, cs.freeze_sample, da, db);
+    if (r.error == CaptureStore::kSnapshotLost) return send_snapshot_lost(res);
     if (!was_frozen) d_.capture.resume();
+    // A silent channel is a measurement that found nothing; a bad window is the caller's error.
+    if (!r.ok && r.error != "one of the channels is silent") return send_error(res, 400, r.error);
+    out.update({{"ok", r.ok}, {"reason", r.ok ? json(nullptr) : json(r.error)},
+                {"start", start}, {"len", len}});
+    if (!r.ok) return send_json(res, out);
+    out.update(xcorr_json(r));
+    return send_json(res, out);
+  }
 
-    const bool ok = !r.good.empty();
-    const SyncSummary sum = summarize_sync(r.good);
-    json summary{{"n", sum.n}};
-    bool trusted = false;
-    if (ok) {
-      const double ms = 1000.0 / rate;
-      summary.update({{"lag_samples_median", sum.lag_samples_median},
-                      {"lag_ms_median", sum.lag_samples_median * ms},
-                      {"lag_m_median", sum.lag_samples_median * ms * c / 1000.0},
-                      {"lag_samples_min", sum.lag_samples_min},
-                      {"lag_samples_max", sum.lag_samples_max},
-                      {"lag_samples_spread", sum.lag_samples_spread},
-                      {"lag_samples_mad", sum.lag_samples_mad},
-                      {"lag_ms_mad", sum.lag_samples_mad * ms},
-                      {"lag_ms_stdev", sum.lag_samples_stdev * ms},
-                      {"lag_ms_p10", sum.lag_samples_p10 * ms},
-                      {"lag_ms_p90", sum.lag_samples_p90 * ms},
-                      {"confidence_median", sum.confidence_median},
-                      {"bimodal", sum.bimodal}});
-      trusted = mode_used == "pings" ? sync_trusted_pings(sum) : sync_trusted_sliding(sum, rate, win);
+  const uint64_t snap_end = cs.valid_start + cs.valid_len;
+  const bool has_since = req.has_param("since") || req.has_param("since_ms_ago");
+  if (since_ms_ago >= 0) {
+    const uint64_t back = static_cast<uint64_t>(std::llround(since_ms_ago * rate / 1000.0));
+    since = snap_end > back ? snap_end - back : 0;
+  }
+  const uint64_t begin = std::max(cs.valid_start, since);
+  const std::string after = has_since ? " after since" : "";
+
+  struct Run {
+    json meas = json::array();
+    std::vector<SyncMeasurement> good;
+    std::string reason;  // set when good is empty
+    size_t skipped = 0;  // measurements entries carrying `skipped`
+  };
+  size_t n_markers = 0, n_no_arrival = 0, n_windows = 0, n_quiet = 0;
+  const std::string pair_name = "ch " + std::to_string(a) + "/" + std::to_string(b);
+
+  // Whether anything plays the ping now: an engine output, or a channel of an enabled sink's
+  // layout, whose source is the ping generator. Its markers are logged either way, so without
+  // this a sync over music would blame "no_arrival" pings nobody was sent.
+  bool ping_routed = false;
+  for (unsigned o = 0; o < channels().outputs; ++o)
+    ping_routed |= routes_gen(d_.ctl.outputs[o], GenId::Ping);
+  for (unsigned k = 0; k < kMaxSinks; ++k) {
+    const SinkControl& sc = d_.ctl.sinks[k];
+    if (!sc.enabled.load(std::memory_order_relaxed)) continue;
+    const unsigned speakers = sink_layout_info(sink_layout(sc)).speakers;
+    for (unsigned c = 0; c < speakers; ++c) ping_routed |= routes_gen(sc.outputs[c], GenId::Ping);
+  }
+
+  // Every ping marker in the frozen buffer. Bracket each ping the way the console's Scope
+  // auto-measure does (app.js labelablePings): the window runs from this emission up to just
+  // before the next, so it holds exactly one ping *arrival* wherever the loopback delay lands
+  // it. A fixed window centred on the emission would miss the arrival once loopback exceeds it —
+  // the cause of the large bogus lags a narrow window reports.
+  auto run_pings = [&] {
+    Run p;
+    const auto pings = known_pings(d_.ctl.ping_log, d_.capture);  // chronological
+    const uint64_t interval =
+        static_cast<uint64_t>(std::llround(d_.ctl.ping.interval_s.load() * rate));
+    for (size_t i = 0; i < pings.size(); ++i) {
+      const uint64_t sample = pings[i].sample;
+      json e{{"center", sample}, {"variant", ping_name(static_cast<PingVariant>(pings[i].variant))}};
+      auto skip = [&](const std::string& why) {
+        e["skipped"] = why;
+        ++p.skipped;
+        p.meas.push_back(e);
+      };
+      if (sample < cs.valid_start || sample >= snap_end) {
+        skip("outside buffer");
+        continue;
+      }
+      if (sample < begin) {
+        skip("before since");
+        continue;
+      }
+      ++n_markers;
+      const uint64_t gap = (i + 1 < pings.size()) ? pings[i + 1].sample - sample : interval;
+      const uint64_t natural = std::min<uint64_t>(
+          std::max<uint64_t>(1024, gap > kPingWinGuard ? gap - kPingWinGuard : 1024), kXcorrMaxLen);
+      const uint64_t room = snap_end - sample;
+      if (room < std::min<uint64_t>(natural, kPingMinWindow)) {
+        skip("too near buffer end");
+        continue;
+      }
+      const uint64_t len = std::min(natural, room);
+      const XcorrResult r = d_.capture.xcorr(a, b, sample, len, cs.freeze_sample, da, db);
+      if (!r.ok) {
+        skip(r.error);
+        continue;
+      }
+      e.update({{"start", sample}, {"len", len}});
+      e.update(xcorr_json(r));
+      // Below the peak floor the correlation is noise, not a captured arrival on this pair —
+      // flag it and keep it out of the summary (the console shows these as a dash).
+      if (r.peak < kPingMinPeak) {
+        e["no_arrival"] = true;
+        ++n_no_arrival;
+      } else {
+        p.good.push_back({r.lag_samples, r.confidence});
+      }
+      p.meas.push_back(e);
     }
-    out.update({{"ok", ok},
-                {"reason", ok ? json(nullptr) : json(r.reason)},
-                {"mode", mode},
-                {"mode_used", mode_used},
-                {"trusted", trusted},
-                {"n_markers", n_markers},
-                {"n_skipped", r.skipped},
-                {"n_no_arrival", n_no_arrival},
-                {"n_windows", n_windows},
-                {"n_quiet", n_quiet},
-                {"snapshot",
-                 {{"freeze_sample", cs.freeze_sample},
-                  {"valid_start", cs.valid_start},
-                  {"valid_len", cs.valid_len},
-                  {"generation", cs.generation}}},
-                {"measurements", r.meas},
-                {"summary", summary}});
-    if (has_since) out["since"] = since;
-    if (mode_used == "sliding")
-      out.update({{"win", win}, {"step", step}, {"min_confidence", min_conf}});
-    send_json(res, out);
-  });
+    if (n_markers == 0) {
+      p.reason = "no ping markers in the snapshot" + after + " (ping generator off?)";
+    } else if (p.good.empty() && n_no_arrival == n_markers) {
+      p.reason = "all " + std::to_string(n_no_arrival) + " pings no_arrival on " + pair_name +
+                 (ping_routed ? ": check routing" : ": the ping is routed to no output or sink");
+    } else if (p.good.empty()) {
+      p.reason = "no ping arrived on " + pair_name + " (" + std::to_string(n_no_arrival) +
+                 " no_arrival, " + std::to_string(n_markers - n_no_arrival) +
+                 " skipped near the buffer end or refused)";
+    }
+    return p;
+  };
+
+  // Windows over the whole snapshot (from since): any content both channels carry, not only
+  // the tester's pings. A window with either channel quiet is skipped unmeasured; a measured one
+  // counts when its correlation is unambiguous (confidence) and real (peak).
+  auto run_sliding = [&] {
+    Run s;
+    const std::vector<uint64_t> starts =
+        sliding_window_starts(begin, snap_end, win, step, kSyncMaxWindows);
+    n_windows = starts.size();
+    size_t quiet_a = 0, quiet_b = 0;
+    for (const uint64_t start : starts) {
+      double ra = -120.0, rb = -120.0;
+      // False only when the snapshot went away (the windows lie inside it): never "quiet".
+      if (!d_.capture.rms_db(a, start, win, &ra, cs.freeze_sample) ||
+          !d_.capture.rms_db(b, start, win, &rb, cs.freeze_sample))
+        break;
+      if (ra < kSyncQuietDb) ++quiet_a;
+      if (rb < kSyncQuietDb) ++quiet_b;
+      if (ra < kSyncQuietDb || rb < kSyncQuietDb) {
+        ++n_quiet;
+        continue;
+      }
+      const XcorrResult r = d_.capture.xcorr(a, b, start, win, cs.freeze_sample, da, db);
+      if (!r.ok) {
+        ++s.skipped;
+        s.meas.push_back({{"start", start}, {"len", win}, {"skipped", r.error}});
+        continue;
+      }
+      const bool kept = r.confidence >= min_conf && r.peak >= kPingMinPeak;
+      s.meas.push_back({{"start", start},
+                        {"len", win},
+                        {"lag_samples", r.lag_samples},
+                        {"lag_ms", r.lag_ms},
+                        {"confidence", r.confidence},
+                        {"peak", r.peak},
+                        {"kept", kept}});
+      if (kept) s.good.push_back({r.lag_samples, r.confidence});
+    }
+    const size_t n = starts.size();
+    if (n == 0) {
+      s.reason = "snapshot" + after + " shorter than one window (" +
+                 std::to_string(snap_end > begin ? snap_end - begin : 0) + " < " +
+                 std::to_string(win) + " samples)";
+    } else if (n_quiet == n && quiet_a == n && quiet_b == n) {
+      s.reason = "both channels silent (RMS below " + std::to_string(int(kSyncQuietDb)) + " dB)";
+    } else if (n_quiet == n && (quiet_a == n || quiet_b == n)) {
+      s.reason = std::string(quiet_a == n ? "ch_a" : "ch_b") + " (" +
+                 info.label(quiet_a == n ? a : b) + ") silent (RMS below " +
+                 std::to_string(int(kSyncQuietDb)) + " dB)";
+    } else if (n_quiet == n) {
+      s.reason = "the two channels are never loud in the same window";
+    } else if (s.good.empty()) {
+      s.reason = "no window correlated with confidence >= " + json(min_conf).dump() +
+                 " (unrelated signals, or a steady tone)";
+    }
+    return s;
+  };
+
+  Run r;
+  std::string mode_used = mode;
+  if (mode == "pings") {
+    r = run_pings();
+  } else if (mode == "sliding") {
+    r = run_sliding();
+  } else {
+    r = run_pings();
+    mode_used = "pings";
+    // Ping markers are logged whether or not the ping is routed anywhere, and a 1 s window of
+    // music still "arrives" (peak) without a ping in it: only unambiguous readings count as the
+    // pair carrying the pings. Music correlates at confidence ~1.1 over a ping window; a ping
+    // reads hundreds; noise reads ~5 and is measured right either way.
+    const size_t clean = static_cast<size_t>(std::count_if(
+        r.good.begin(), r.good.end(), [&](const SyncMeasurement& m) { return m.confidence >= min_conf; }));
+    if (clean < kSyncAutoMinPings) {
+      Run s = run_sliding();
+      if (!s.good.empty() || clean == 0) {
+        // What the pings found, only when something plays them: a sync over music with the
+        // ping routed nowhere has its markers logged all the same, and "all N pings no_arrival"
+        // would send the caller to check a routing nobody asked for.
+        if (s.good.empty() && ping_routed) {
+          if (r.reason.empty())  // pings arrived, but none unambiguous
+            r.reason = std::to_string(r.good.size()) + " arrived on " + pair_name +
+                       ", none with confidence >= " + json(min_conf).dump();
+          s.reason += "; pings: " + r.reason;
+        }
+        r = std::move(s);
+        mode_used = "sliding";
+      } else {
+        // Sliding found nothing, 1-2 clean pings did: they are the answer, and only they.
+        r.good.erase(std::remove_if(r.good.begin(), r.good.end(),
+                                    [&](const SyncMeasurement& m) { return m.confidence < min_conf; }),
+                     r.good.end());
+      }
+    }
+  }
+  // Pinned reads fail only once the snapshot is no longer `cs`, and it never comes back: so
+  // this one check says whether every reading above came from it.
+  const CaptureStatus post = d_.capture.status();
+  if (!post.frozen || post.freeze_sample != cs.freeze_sample) return send_snapshot_lost(res);
+  if (!was_frozen) d_.capture.resume();
+
+  const bool ok = !r.good.empty();
+  const SyncSummary sum = summarize_sync(r.good);
+  json summary{{"n", sum.n}};
+  bool trusted = false;
+  if (ok) {
+    const double ms = 1000.0 / rate;
+    summary.update({{"lag_samples_median", sum.lag_samples_median},
+                    {"lag_ms_median", sum.lag_samples_median * ms},
+                    {"lag_m_median", sum.lag_samples_median * ms * kSpeedOfSound / 1000.0},
+                    {"lag_samples_min", sum.lag_samples_min},
+                    {"lag_samples_max", sum.lag_samples_max},
+                    {"lag_samples_spread", sum.lag_samples_spread},
+                    {"lag_samples_mad", sum.lag_samples_mad},
+                    {"lag_ms_mad", sum.lag_samples_mad * ms},
+                    {"lag_ms_stdev", sum.lag_samples_stdev * ms},
+                    {"lag_ms_p10", sum.lag_samples_p10 * ms},
+                    {"lag_ms_p90", sum.lag_samples_p90 * ms},
+                    {"confidence_median", sum.confidence_median},
+                    {"bimodal", sum.bimodal}});
+    trusted = mode_used == "pings" ? sync_trusted_pings(sum) : sync_trusted_sliding(sum, rate, win);
+  }
+  out.update({{"ok", ok},
+              {"reason", ok ? json(nullptr) : json(r.reason)},
+              {"mode", mode},
+              {"mode_used", mode_used},
+              {"trusted", trusted},
+              {"n_markers", n_markers},
+              {"n_skipped", r.skipped},
+              {"n_no_arrival", n_no_arrival},
+              {"n_windows", n_windows},
+              {"n_quiet", n_quiet},
+              {"snapshot",
+               {{"freeze_sample", cs.freeze_sample},
+                {"valid_start", cs.valid_start},
+                {"valid_len", cs.valid_len},
+                {"generation", cs.generation}}},
+              {"measurements", r.meas},
+              {"summary", summary}});
+  if (has_since) out["since"] = since;
+  if (mode_used == "sliding")
+    out.update({{"win", win}, {"step", step}, {"min_confidence", min_conf}});
+  send_json(res, out);
+}
+
+void WebServer::install_system_routes() {
+  httplib::Server& svr = *svr_;
 
   svr.Post("/api/config/save", [this](const httplib::Request&, httplib::Response& res) {
     Config base;
@@ -3215,6 +3217,10 @@ void WebServer::install_routes() {
     d_.kmsg.process_line(req.body.empty() ? "bcm2835-i2s: I2S SYNC error!" : req.body);
     send_json(res, json{{"ok", true}, {"sync_errors", d_.kmsg.sync_errors()}});
   });
+}
+
+void WebServer::install_stream_routes() {
+  httplib::Server& svr = *svr_;
 
   svr.WebSocket("/api/ws", [this](const httplib::Request&, httplib::ws::WebSocket& ws) {
     auto client = hub_.add();
@@ -3254,7 +3260,11 @@ void WebServer::install_routes() {
     const unsigned rate = d_.engine.stats().rate;
 
     if (want_opus && opus_rate_supported(rate)) {
-      const BitrateOverride br = query_bitrate(req);
+      BitrateOverride br;
+      if (!query_bitrate(req, &br)) {
+        ws.close(httplib::ws::CloseStatus::PolicyViolation, kBadBitrate);
+        return;
+      }
       bool ok = false;
       OpusMonoEncoder enc(rate, effective_kbps(br, d_.ctl), &ok);
       if (!ok) {
@@ -3350,7 +3360,8 @@ void WebServer::install_routes() {
         std::make_shared<StreamSlot>(ogg_streams_, kMaxOggStreams, "multichannel");
     if (!ogg_slot->acquired()) return send_error(res, 503, "too many multichannel streams");
 
-    const BitrateOverride br = query_bitrate(req);
+    BitrateOverride br;
+    if (!query_bitrate(req, &br)) return send_error(res, 400, kBadBitrate);
 
     bool ok = false;
     auto enc = std::make_shared<OpusOggMultiEncoder>(rate, effective_kbps(br, d_.ctl),

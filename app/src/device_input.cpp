@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "audio_engine.h"
+#include "util/clock.h"
 #include "util/log.h"
 #include "util/rt.h"
 
@@ -16,17 +17,6 @@ namespace {
 // A device that has delivered nothing for this long is treated as gone, and reopened.
 constexpr unsigned kReadStallMs = 2000;
 
-size_t timeline_frames(double rate) {
-  const size_t want = static_cast<size_t>(rate * kNetTimelineMs / 1000.0);
-  size_t p = 1;
-  while (p < want) p <<= 1;
-  return p;
-}
-
-void sleep_ms(unsigned ms) {
-  timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>((ms % 1000) * 1000000L)};
-  nanosleep(&ts, nullptr);
-}
 
 }  // namespace
 
@@ -38,7 +28,7 @@ DeviceInput::DeviceInput(std::string id, std::string alsa, unsigned channels,
       ctl_(ctl),
       engine_(engine),
       clock_(engine.clock()),
-      placer_(channels, first_column, timeline_frames(engine.rate()), engine.denoise_plan()) {}
+      placer_(channels, first_column, net_timeline_frames(engine.rate()), engine.denoise_plan()) {}
 
 DeviceInput::~DeviceInput() { stop(); }
 
@@ -88,7 +78,7 @@ void DeviceInput::run() {
         LOG_ERROR("{} — retrying every {} s", err, kReopenDelayS);
         logged = err;
       }
-      for (unsigned i = 0; i < kReopenDelayS * 10 && running_.load(); ++i) sleep_ms(100);
+      sleep_while(running_, kReopenDelayS * 1000);
       continue;
     }
     logged.clear();
@@ -97,7 +87,7 @@ void DeviceInput::run() {
     close_pcm();
     if (!clean && running_.load()) {
       LOG_WARN("{}: capture stopped — reopening in {} s", id_, kReopenDelayS);
-      for (unsigned i = 0; i < kReopenDelayS * 10 && running_.load(); ++i) sleep_ms(100);
+      sleep_while(running_, kReopenDelayS * 1000);
     }
   }
 }
@@ -190,7 +180,7 @@ void DeviceInput::close_pcm() {
 }
 
 bool DeviceInput::stream() {
-  const uint64_t max_lead = static_cast<uint64_t>(rate_ * kNetTimelineMs / 2000.0);
+  const uint64_t max_lead = net_timeline_max_lead(rate_);
   bool anchored = false;
   // Placed without a gap since the stream opened: a re-anchor (an xrun, a resync) still writes
   // what a running denoiser holds; the first anchor after a reopen or an engine stop does not.

@@ -12,14 +12,11 @@
 
 #include "util/log.h"
 
+#include "util/strings.h"
+
 namespace st {
 
 namespace {
-
-std::string lower(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-  return s;
-}
 
 bool has_any(const std::string& s, std::initializer_list<const char*> words) {
   for (const char* w : words)
@@ -29,7 +26,7 @@ bool has_any(const std::string& s, std::initializer_list<const char*> words) {
 
 // Words in a playback volume's name that make it an input's: what it plays is the input.
 bool input_like(const std::string& name) {
-  return has_any(lower(name), {"mic", "capture", "sidetone", "monitor", "loopback", "input"});
+  return has_any(ascii_lower(name), {"mic", "capture", "sidetone", "monitor", "loopback", "input"});
 }
 
 constexpr long kMuteMdb = -9999999;  // SND_CTL_TLV_DB_GAIN_MUTE
@@ -77,7 +74,7 @@ int pick_mixer_elem(const std::vector<MixerElemInfo>& elems, MixerDir dir, bool 
     if (e.common_volume) return false;
     if (dir == MixerDir::Capture) return e.capture_volume;
     if (!e.playback_volume || e.capture_volume || input_like(e.name)) return false;
-    const std::string n = lower(e.name);
+    const std::string n = ascii_lower(e.name);
     return n != "line" && n != "cd" && n != "aux" && n != "phone" && n != "video";
   };
   static const char* const kCapture[] = {"Mic", "Capture", "Headset", "Line"};
@@ -646,7 +643,10 @@ void HwGain::close_locked(const std::string& why) {
   publish_locked();
 }
 
-float hw_gain_step_db(const HwGainInfo& before, const HwGainInfo& after) {
+// How far a dB control moved the level between two reports, for an input's Denoise
+// (InputControl::level_step_db): 0 where that cannot be told (a percent control, another pick, a
+// (un)mute, nothing open).
+static float hw_gain_step_db(const HwGainInfo& before, const HwGainInfo& after) {
   if (!before.available || !after.available || before.control != after.control ||
       before.unit != "dB" || after.unit != "dB" || before.muted || after.muted)
     return 0.0f;

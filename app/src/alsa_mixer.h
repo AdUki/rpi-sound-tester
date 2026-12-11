@@ -67,11 +67,6 @@ struct HwGainInfo {
   std::string why;     // why there is no control in use
 };
 
-// How far a dB control moved the level between two reports, for an input's Denoise
-// (InputControl::level_step_db): 0 where that cannot be told (a percent control, another pick, a
-// (un)mute, nothing open).
-float hw_gain_step_db(const HwGainInfo& before, const HwGainInfo& after);
-
 // The level steps one service() or apply() saw. Each change is read, and so counted, by exactly one
 // call: the one holding the card when it was read.
 struct HwGainMove {

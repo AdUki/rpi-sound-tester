@@ -100,7 +100,6 @@ class Devices {
   bool set_sink_sync_delay(const std::string& id, float ms);
   bool set_input_sync_delay(const std::string& id, float ms);
   SyncDelay sink_sync_delay(const std::string& id) const;
-  SyncDelay input_sync_delay(const std::string& id) const;
   // For a save: every capture device's operator sync delay ever set.
   std::map<std::string, float> input_sync_configs() const;
 
@@ -209,16 +208,17 @@ class Devices {
   // config.json's capture volumes; the bound devices' own are in their HwGain.
   std::map<std::string, HwGainLevel> input_hw_gain_;
   std::vector<DeviceStatus> devices_;
-  // The HwGain of device `id` in one direction, or nullptr; *found: the device is bound. m_ held.
-  HwGain* input_hw_locked(const std::string& id, bool* found) const;
-  HwGain* sink_hw_locked(const std::string& id, bool* found) const;
+  // The slot sink `id` is bound to, or -1; the bound capture device `id`, or nullptr. m_ held.
+  int slot_locked(const std::string& id) const;
+  const Input* input_locked(const std::string& id) const;
   // A HwGain for the card of `alsa`, or nullptr for a name that is no card's.
   std::unique_ptr<HwGain> make_hw_gain(const std::string& who, const std::string& alsa,
                                        MixerDir dir, std::optional<HwGainLevel> saved) const;
   static HwSet hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err,
                       HwGainMove* moved = nullptr);
-  // board.json's calibration plus the operator's, as engine frames. m_ held.
-  int32_t sync_frames_locked(float builtin_ms, float ms) const;
+  // board.json's calibration of device `id` (its output or input side) plus the operator's `ms`,
+  // as engine frames.
+  int32_t sync_frames(const std::string& id, bool output, float ms) const;
 
   std::thread thread_;
   bool running_ = false;  // under wake_m_

@@ -27,8 +27,9 @@ void test_addresses() {
 }
 
 void test_device_paths() {
-  CHECK_EQ(bt_device_path("/org/bluez/hci0", "5c:e9:1e:22:40:01"),
-           std::string("/org/bluez/hci0/dev_5C_E9_1E_22_40_01"));
+  CHECK_EQ(bt_device_address("/org/bluez/hci0/dev_5C_E9_1E_22_40_01"),
+           std::string("5C:E9:1E:22:40:01"));
+  CHECK_EQ(bt_device_address("/org/bluez/hci0"), std::string());
 }
 
 // A board runs its only radio, or hci0 when a dongle joins it. A desktop names the one that is the

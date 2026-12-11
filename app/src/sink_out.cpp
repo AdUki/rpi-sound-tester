@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "audio_engine.h"
+#include "util/clock.h"
 #include "util/dsp.h"
 #include "util/log.h"
 #include "util/rt.h"
@@ -75,6 +76,16 @@ void SinkOutput::stop() {
   stop_locked();
 }
 
+void SinkOutput::set_enabled(bool on) {
+  if (on) {
+    sctl_.enabled.store(true);
+    start();
+  } else {
+    stop();
+    sctl_.enabled.store(false);
+  }
+}
+
 void SinkOutput::start_locked() {
   if (running_.load()) return;
   running_.store(true);
@@ -118,11 +129,6 @@ void SinkOutput::restart() {
   start_locked();
 }
 
-SinkDevice SinkOutput::device() const {
-  std::lock_guard<std::mutex> lk(m_);
-  return device_;
-}
-
 unsigned SinkOutput::sample_rate() const {
   std::lock_guard<std::mutex> lk(m_);
   return sample_rate_;
@@ -163,11 +169,6 @@ SinkStatus SinkOutput::status() const {
   return s;
 }
 
-void SinkOutput::sleep_ms(unsigned ms) const {
-  timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>((ms % 1000) * 1000000L)};
-  nanosleep(&ts, nullptr);
-}
-
 void SinkOutput::run() {
   {
     std::lock_guard<std::mutex> lk(m_);
@@ -186,7 +187,7 @@ void SinkOutput::run() {
         LOG_ERROR("{} — retrying every {} s", err, kReopenDelayS);
         logged = err;
       }
-      for (unsigned i = 0; i < kReopenDelayS * 10 && running_.load(); ++i) sleep_ms(100);
+      sleep_while(running_, kReopenDelayS * 1000);
       continue;
     }
     logged.clear();
@@ -195,7 +196,7 @@ void SinkOutput::run() {
     close_pcm();
     if (!clean && running_.load()) {
       LOG_WARN("{}: stream stopped — reopening in {} s", name_, kReopenDelayS);
-      for (unsigned i = 0; i < kReopenDelayS * 10 && running_.load(); ++i) sleep_ms(100);
+      sleep_while(running_, kReopenDelayS * 1000);
     }
   }
   LOG_INFO("{}: stopped", name_);

@@ -1,10 +1,13 @@
 #include "genie_select.h"
 
+#include "control.h"
+
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdlib>
 #include <map>
+
+#include "util/strings.h"
 
 namespace st {
 
@@ -54,21 +57,14 @@ InputSelection fail(int status, std::string msg) {
 
 }  // namespace
 
-const char* input_kind_name(InputKind k) {
-  switch (k) {
-    case InputKind::Net: return "net";
-    case InputKind::Device: return "device";
-    case InputKind::Local: break;
-  }
-  return "local";
-}
+namespace {
+constexpr const char* kInputKindNames[] = {"local", "net", "device"};
+}  // namespace
+
+const char* input_kind_name(InputKind k) { return enum_name(kInputKindNames, k, "local"); }
 
 bool parse_input_kind(const std::string& s, InputKind* out) {
-  if (s == "local") *out = InputKind::Local;
-  else if (s == "net") *out = InputKind::Net;
-  else if (s == "device") *out = InputKind::Device;
-  else return false;
-  return true;
+  return parse_enum(kInputKindNames, s, out);
 }
 
 InputKind input_kind(const ChannelLayout& layout, unsigned c) {
@@ -82,26 +78,17 @@ bool parse_ch_list(const std::vector<std::string>& values, unsigned total,
   out->clear();
   const std::string range = "ch must be 0.." + std::to_string(total ? total - 1 : 0);
   for (const std::string& v : values) {
-    size_t pos = 0;
-    while (true) {
-      const size_t comma = v.find(',', pos);
-      const std::string item = v.substr(pos, comma == std::string::npos ? std::string::npos
-                                                                         : comma - pos);
-      if (item.empty() || !std::all_of(item.begin(), item.end(),
-                                       [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)); })) {
+    for (const std::string& item : split(v, ',')) {
+      if (item.empty() || !all_digits(item)) {
         *err = "ch takes input numbers, a comma list or repeated ch= (got '" + v + "'); " + range;
         return false;
       }
-      errno = 0;
-      const unsigned long n = std::strtoul(item.c_str(), nullptr, 10);
-      if (errno != 0 || n >= total) {
+      unsigned c = 0;
+      if (!parse_num(item, &c) || c >= total) {
         *err = range;
         return false;
       }
-      const unsigned c = static_cast<unsigned>(n);
       if (std::find(out->begin(), out->end(), c) == out->end()) out->push_back(c);
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
     }
   }
   if (out->empty()) {
@@ -117,7 +104,7 @@ bool parse_sync_side(const std::string& v, unsigned total, InputSelector* out, s
     *err = "must not be empty: an input number or <device>[/<stream>]";
     return false;
   }
-  if (std::all_of(v.begin(), v.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
+  if (all_digits(v))
     return parse_ch_list({v}, total, &out->ch, err);
   const size_t slash = v.find('/');
   out->device = v.substr(0, slash);

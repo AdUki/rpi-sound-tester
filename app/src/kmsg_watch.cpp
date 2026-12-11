@@ -12,14 +12,14 @@
 
 #include "util/log.h"
 
+#include "util/strings.h"
+
 namespace st {
 
 namespace {
 
 bool is_sync_error(const std::string& line) {
-  std::string low = line;
-  std::transform(low.begin(), low.end(), low.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const std::string low = ascii_lower(line);
   return low.find("i2s") != std::string::npos && low.find("sync error") != std::string::npos;
 }
 

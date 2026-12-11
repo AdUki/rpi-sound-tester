@@ -85,58 +85,37 @@ BackendShape AlsaLinkedBackend::shape() const {
 bool AlsaLinkedBackend::configure(snd_pcm_t* pcm, unsigned channels, const char* what) {
   snd_pcm_hw_params_t* hw;
   snd_pcm_hw_params_alloca(&hw);
+  // "<what>: <step>: <ALSA's reason>", the message /api/state shows.
+  const auto fail = [&](const std::string& step, int err) {
+    set_error(std::string(what) + ": " + step + ": " + snd_strerror(err));
+    return false;
+  };
 
   int err = snd_pcm_hw_params_any(pcm, hw);
-  if (err < 0) {
-    set_error(std::string(what) + ": hw_params_any: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("hw_params_any", err);
 
   err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED);
-  if (err < 0) {
-    set_error(std::string(what) + ": set_access: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("set_access", err);
 
   err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S32_LE);
-  if (err < 0) {
-    set_error(std::string(what) + ": S32_LE not available: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("S32_LE not available", err);
 
   err = snd_pcm_hw_params_set_channels(pcm, hw, channels);
-  if (err < 0) {
-    set_error(std::string(what) + ": " + std::to_string(channels) +
-                  " channels not available: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail(std::to_string(channels) + " channels not available", err);
 
   err = snd_pcm_hw_params_set_rate(pcm, hw, opt_.rate, 0);
-  if (err < 0) {
-    set_error(std::string(what) + ": rate " + std::to_string(opt_.rate) +
-                  " not available: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("rate " + std::to_string(opt_.rate) + " not available", err);
 
   snd_pcm_uframes_t period = opt_.period;
   err = snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, nullptr);
-  if (err < 0) {
-    set_error(std::string(what) + ": set_period_size: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("set_period_size", err);
 
   snd_pcm_uframes_t buffer = static_cast<snd_pcm_uframes_t>(opt_.period) * opt_.periods;
   err = snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer);
-  if (err < 0) {
-    set_error(std::string(what) + ": set_buffer_size: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("set_buffer_size", err);
 
   err = snd_pcm_hw_params(pcm, hw);
-  if (err < 0) {
-    set_error(std::string(what) + ": hw_params: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("hw_params", err);
 
   if (period != opt_.period) {
     LOG_WARN("{}: driver chose period {} (asked {})", what, static_cast<unsigned>(period),
@@ -149,19 +128,13 @@ bool AlsaLinkedBackend::configure(snd_pcm_t* pcm, unsigned channels, const char*
   snd_pcm_sw_params_t* sw;
   snd_pcm_sw_params_alloca(&sw);
   err = snd_pcm_sw_params_current(pcm, sw);
-  if (err < 0) {
-    set_error(std::string(what) + ": sw_params_current: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("sw_params_current", err);
   // Nothing may auto-start: the linked group is started once, explicitly, so capture and
   // playback share sample zero.
   snd_pcm_sw_params_set_start_threshold(pcm, sw, 0x7fffffff);
   snd_pcm_sw_params_set_avail_min(pcm, sw, opt_.period);
   err = snd_pcm_sw_params(pcm, sw);
-  if (err < 0) {
-    set_error(std::string(what) + ": sw_params: " + snd_strerror(err));
-    return false;
-  }
+  if (err < 0) return fail("sw_params", err);
   return true;
 }
 

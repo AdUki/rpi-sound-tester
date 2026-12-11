@@ -26,6 +26,16 @@ namespace st {
 
 namespace {
 
+// fsync a directory, so a rename inside it is on the medium; best effort, as there is no undoing
+// the rename by then.
+void fsync_dir(const std::string& path) {
+  const int dir = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir >= 0) {
+    fsync(dir);
+    close(dir);
+  }
+}
+
 std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   if (!f) return {};
@@ -528,22 +538,24 @@ bool ConfigStore::remount(bool writable, std::string* err) const {
 Config ConfigStore::load() {
   Config cfg;
   std::string err;
+  // A text that is there and parses; "" (missing or empty) leaves err empty.
+  const auto parse = [&](const std::string& path) {
+    const std::string text = read_file(path);
+    err.clear();
+    return !text.empty() && Config::from_json(text, &cfg, &err);
+  };
 
-  const std::string saved = read_file(saved_path_);
-  if (!saved.empty()) {
-    if (Config::from_json(saved, &cfg, &err)) {
-      LOG_INFO("loaded saved config from {}", saved_path_);
-      return cfg;
-    }
-    LOG_WARN("ignoring invalid saved config {}: {}", saved_path_, err);
+  if (parse(saved_path_)) {
+    LOG_INFO("loaded saved config from {}", saved_path_);
+    return cfg;
   }
+  if (!err.empty()) LOG_WARN("ignoring invalid saved config {}: {}", saved_path_, err);
 
-  const std::string defaults = read_file(defaults_path_);
-  if (!defaults.empty()) {
-    if (Config::from_json(defaults, &cfg, &err)) {
-      LOG_INFO("loaded defaults from {}", defaults_path_);
-      return cfg;
-    }
+  if (parse(defaults_path_)) {
+    LOG_INFO("loaded defaults from {}", defaults_path_);
+    return cfg;
+  }
+  if (!err.empty()) {
     LOG_WARN("invalid defaults {}: {} — using built-ins", defaults_path_, err);
   } else {
     LOG_WARN("no config at {} — using built-ins", defaults_path_);
@@ -562,64 +574,59 @@ bool ConfigStore::save(const Config& cfg, std::string* err) {
               data_dir_);
     return false;
   }
-  if (!remount(true, err)) return false;
+  return while_writable(err, [&] {
+    bool ok = false;
+    const std::string tmp = saved_path_ + ".tmp";
+    const std::string text = cfg.to_json();
 
-  bool ok = false;
-  const std::string tmp = saved_path_ + ".tmp";
-  const std::string text = cfg.to_json();
-
-  // Durability order matters: the data must be on the medium before the rename publishes
-  // it, and the rename itself must be on the medium before power can be pulled.
-  int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) {
-    if (err) *err = std::string("open ") + tmp + ": " + strerror(errno);
-  } else {
-    ssize_t written = write(fd, text.data(), text.size());
-    if (written != static_cast<ssize_t>(text.size())) {
-      if (err) *err = std::string("write: ") + strerror(errno);
-      close(fd);
-    } else if (fsync(fd) != 0) {
-      if (err) *err = std::string("fsync: ") + strerror(errno);
-      close(fd);
+    // Durability order matters: the data must be on the medium before the rename publishes
+    // it, and the rename itself must be on the medium before power can be pulled.
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+      if (err) *err = std::string("open ") + tmp + ": " + strerror(errno);
     } else {
-      close(fd);
-      if (rename(tmp.c_str(), saved_path_.c_str()) != 0) {
-        if (err) *err = std::string("rename: ") + strerror(errno);
+      ssize_t written = write(fd, text.data(), text.size());
+      if (written != static_cast<ssize_t>(text.size())) {
+        if (err) *err = std::string("write: ") + strerror(errno);
+        close(fd);
+      } else if (fsync(fd) != 0) {
+        if (err) *err = std::string("fsync: ") + strerror(errno);
+        close(fd);
       } else {
-        int dir = open(data_dir_.c_str(), O_RDONLY | O_DIRECTORY);
-        if (dir >= 0) {
-          fsync(dir);
-          close(dir);
+        close(fd);
+        if (rename(tmp.c_str(), saved_path_.c_str()) != 0) {
+          if (err) *err = std::string("rename: ") + strerror(errno);
+        } else {
+          fsync_dir(data_dir_);
+          ok = true;
         }
-        ok = true;
       }
     }
-  }
 
-  if (!ok) unlink(tmp.c_str());
-
-  std::string rerr;
-  if (!remount(false, &rerr)) LOG_ERROR("{} — data partition left writable!", rerr);
-
-  if (ok) LOG_INFO("saved boot defaults to {}", saved_path_);
-  return ok;
+    if (!ok) unlink(tmp.c_str());
+    if (ok) LOG_INFO("saved boot defaults to {}", saved_path_);
+    return ok;
+  });
 }
 
 bool ConfigStore::reset(std::string* err) {
   std::lock_guard<std::mutex> lk(write_m_);
   if (!has_saved()) return true;
+  return while_writable(err, [&] {
+    if (unlink(saved_path_.c_str()) != 0 && errno != ENOENT) {
+      if (err) *err = std::string("unlink: ") + strerror(errno);
+      return false;
+    }
+    LOG_INFO("removed {} — next boot uses the image defaults", saved_path_);
+    return true;
+  });
+}
+
+bool ConfigStore::while_writable(std::string* err, const std::function<bool()>& work) const {
   if (!remount(true, err)) return false;
-
-  bool ok = true;
-  if (unlink(saved_path_.c_str()) != 0 && errno != ENOENT) {
-    if (err) *err = std::string("unlink: ") + strerror(errno);
-    ok = false;
-  }
-
+  const bool ok = work();
   std::string rerr;
   if (!remount(false, &rerr)) LOG_ERROR("{} — data partition left writable!", rerr);
-
-  if (ok) LOG_INFO("removed {} — next boot uses the image defaults", saved_path_);
   return ok;
 }
 
@@ -665,41 +672,34 @@ bool ConfigStore::save_dir(const std::string& src, const std::string& name, std:
     if (err) *err = src + " is not a directory";
     return false;
   }
-  if (!remount(true, err)) return false;
-
-  // Copied beside the old tree and swapped in by rename, so a power cut leaves either the old
-  // pairings or the new ones, never half of each. The .old step exists because a directory cannot
-  // be renamed over a non-empty one.
-  const fs::path dst = fs::path(data_dir_) / name;
-  const fs::path tmp = fs::path(data_dir_) / (name + ".new");
-  const fs::path old = fs::path(data_dir_) / (name + ".old");
-  bool ok = false;
-  fs::remove_all(tmp, ec);
-  fs::remove_all(old, ec);
-  fs::copy(src, tmp, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
-  if (ec) {
-    if (err) *err = "copy " + src + ": " + ec.message();
-  } else if (fsync_tree(tmp, err)) {
-    if (fs::exists(dst, ec)) fs::rename(dst, old, ec);
-    if (!ec) fs::rename(tmp, dst, ec);
+  return while_writable(err, [&] {
+    // Copied beside the old tree and swapped in by rename, so a power cut leaves either the old
+    // pairings or the new ones, never half of each. The .old step exists because a directory cannot
+    // be renamed over a non-empty one.
+    const fs::path dst = fs::path(data_dir_) / name;
+    const fs::path tmp = fs::path(data_dir_) / (name + ".new");
+    const fs::path old = fs::path(data_dir_) / (name + ".old");
+    bool ok = false;
+    fs::remove_all(tmp, ec);
+    fs::remove_all(old, ec);
+    fs::copy(src, tmp, fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
     if (ec) {
-      if (err) *err = "rename into " + dst.string() + ": " + ec.message();
-    } else {
-      fs::remove_all(old, ec);
-      const int dir = open(data_dir_.c_str(), O_RDONLY | O_DIRECTORY);
-      if (dir >= 0) {
-        fsync(dir);
-        close(dir);
+      if (err) *err = "copy " + src + ": " + ec.message();
+    } else if (fsync_tree(tmp, err)) {
+      if (fs::exists(dst, ec)) fs::rename(dst, old, ec);
+      if (!ec) fs::rename(tmp, dst, ec);
+      if (ec) {
+        if (err) *err = "rename into " + dst.string() + ": " + ec.message();
+      } else {
+        fs::remove_all(old, ec);
+        fsync_dir(data_dir_);
+        ok = true;
       }
-      ok = true;
     }
-  }
-  if (!ok) fs::remove_all(tmp, ec);
-
-  std::string rerr;
-  if (!remount(false, &rerr)) LOG_ERROR("{} — data partition left writable!", rerr);
-  if (ok) LOG_INFO("saved {} to {}", src, dst.string());
-  return ok;
+    if (!ok) fs::remove_all(tmp, ec);
+    if (ok) LOG_INFO("saved {} to {}", src, dst.string());
+    return ok;
+  });
 }
 
 }  // namespace st

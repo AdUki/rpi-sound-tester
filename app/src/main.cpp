@@ -343,15 +343,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<st::BtTesterPlayer> bt_player;
   if (const int slot = devices.slot_of(st::kBtSinkId); slot >= 0) {
     st::SinkOutput& out = devices.output(static_cast<unsigned>(slot));
-    bt_player = std::make_unique<st::BtTesterPlayer>(ctl, out.control(), [&out](bool on) {
-      if (on) {
-        out.control().enabled.store(true);
-        out.start();
-      } else {
-        out.stop();
-        out.control().enabled.store(false);
-      }
-    });
+    bt_player = std::make_unique<st::BtTesterPlayer>(ctl, out.control(), [&out](bool on) { out.set_enabled(on); });
     bt.set_local_player({[p = bt_player.get()](uint64_t now_ns) { return p->poll(now_ns); },
                          [p = bt_player.get()](const std::string& cmd) { return p->command(cmd); }});
   }

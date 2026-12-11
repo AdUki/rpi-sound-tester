@@ -2,10 +2,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+#include <nlohmann/json_fwd.hpp>
 
 #include "util/sysinfo.h"
 
@@ -24,9 +27,14 @@
 
 namespace httplib {
 class Server;
+struct Request;
+struct Response;
 }
 
 namespace st {
+
+// One request's view of the inputs (webserver.cpp).
+struct InputInfo;
 
 struct WebOptions {
   std::string www_dir = "/usr/share/soundtester/www";
@@ -69,7 +77,33 @@ class WebServer {
 
  private:
   void install_routes();
+  // install_routes() in parts, called in this order: httplib matches routes in registration order.
+  void install_static_routes();
+  void install_state_routes();
+  void install_io_routes();
+  void install_sink_routes();
+  void install_bluetooth_routes();
+  void install_generator_routes();
+  void install_net_routes();
+  void install_capture_routes();
+  void install_genie_routes();
+  void install_system_routes();
+  void install_stream_routes();
   void run_publisher();
+
+  // Helpers more than one route shares.
+  InputInfo input_info();
+  nlohmann::json inputs_json(const InputInfo& info, const AnalysisSnapshot& as);
+  bool find_sink(const httplib::Request& req, Devices::Sink* out);
+  nlohmann::json bt_state();
+  std::function<void(const httplib::Request&, httplib::Response&)> bt_device_route(
+      BtManager::Action action);
+  nlohmann::json net_state_json();
+
+  // The genie handlers too long to sit inline in install_genie_routes().
+  void genie_wait(const httplib::Request& req, httplib::Response& res);
+  void genie_watch(const httplib::Request& req, httplib::Response& res);
+  void genie_sync(const httplib::Request& req, httplib::Response& res);
 
   Deps d_;
   WebOptions opt_;

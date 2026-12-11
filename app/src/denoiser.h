@@ -65,7 +65,6 @@ class Denoiser {
   // Running on >= 2 latency() exact zeros: frames are skipped (the output is zero).
   bool asleep() const { return running_ && asleep_; }
   // Has a noise estimate.
-  bool seeded() const { return seeded_; }
 
   // Idle, with no history: frame, OLA and estimate gone.
   void reset();

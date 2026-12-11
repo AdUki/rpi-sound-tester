@@ -64,6 +64,15 @@ std::string lower(std::string s) {
   return s;
 }
 
+// One basic value of `type`, read as a T, into JSON as itself.
+template <class T>
+int read_basic(sd_bus_message* m, char type, json* out) {
+  T v{};
+  const int r = sd_bus_message_read_basic(m, type, &v);
+  *out = v;
+  return r;
+}
+
 // Reads the next complete value of `m` into JSON: numbers, strings and booleans as themselves,
 // arrays as arrays, dictionaries as objects (keyed by their key's text), structs as arrays and
 // variants as what they hold. One reader for every reply this file parses, so that BlueZ's
@@ -76,58 +85,18 @@ int read_json(sd_bus_message* m, json* out) {
   if (r <= 0) return r;
 
   switch (type) {
-    case SD_BUS_TYPE_BYTE: {
-      uint8_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
+    case SD_BUS_TYPE_BYTE: r = read_basic<uint8_t>(m, type, out); break;
+    case SD_BUS_TYPE_INT16: r = read_basic<int16_t>(m, type, out); break;
+    case SD_BUS_TYPE_UINT16: r = read_basic<uint16_t>(m, type, out); break;
+    case SD_BUS_TYPE_INT32: r = read_basic<int32_t>(m, type, out); break;
+    case SD_BUS_TYPE_UINT32: r = read_basic<uint32_t>(m, type, out); break;
+    case SD_BUS_TYPE_INT64: r = read_basic<int64_t>(m, type, out); break;
+    case SD_BUS_TYPE_UINT64: r = read_basic<uint64_t>(m, type, out); break;
+    case SD_BUS_TYPE_DOUBLE: r = read_basic<double>(m, type, out); break;
     case SD_BUS_TYPE_BOOLEAN: {
       int v = 0;
       r = sd_bus_message_read_basic(m, type, &v);
       *out = v != 0;
-      break;
-    }
-    case SD_BUS_TYPE_INT16: {
-      int16_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_UINT16: {
-      uint16_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_INT32: {
-      int32_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_UINT32: {
-      uint32_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_INT64: {
-      int64_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_UINT64: {
-      uint64_t v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
-      break;
-    }
-    case SD_BUS_TYPE_DOUBLE: {
-      double v = 0;
-      r = sd_bus_message_read_basic(m, type, &v);
-      *out = v;
       break;
     }
     case SD_BUS_TYPE_STRING:
@@ -150,9 +119,10 @@ int read_json(sd_bus_message* m, json* out) {
       r = sd_bus_message_exit_container(m);
       break;
     }
-    case SD_BUS_TYPE_ARRAY: {
+    case SD_BUS_TYPE_ARRAY:
+    case SD_BUS_TYPE_STRUCT: {
       if ((r = sd_bus_message_enter_container(m, type, contents)) < 0) return r;
-      if (contents[0] == SD_BUS_TYPE_DICT_ENTRY_BEGIN) {
+      if (type == SD_BUS_TYPE_ARRAY && contents[0] == SD_BUS_TYPE_DICT_ENTRY_BEGIN) {
         *out = json::object();
         const std::string entry(contents + 1, strlen(contents) - 2);
         while ((r = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, entry.c_str())) > 0) {
@@ -162,24 +132,13 @@ int read_json(sd_bus_message* m, json* out) {
           if ((r = sd_bus_message_exit_container(m)) < 0) return r;
         }
       } else {
+        // Any other array, and a struct: its values in order, until the container ends.
         *out = json::array();
         for (;;) {
           json v;
           if ((r = read_json(m, &v)) <= 0) break;
           out->push_back(std::move(v));
         }
-      }
-      if (r < 0) return r;
-      r = sd_bus_message_exit_container(m);
-      break;
-    }
-    case SD_BUS_TYPE_STRUCT: {
-      if ((r = sd_bus_message_enter_container(m, type, contents)) < 0) return r;
-      *out = json::array();
-      for (;;) {
-        json v;
-        if ((r = read_json(m, &v)) <= 0) break;
-        out->push_back(std::move(v));
       }
       if (r < 0) return r;
       r = sd_bus_message_exit_container(m);
@@ -243,14 +202,6 @@ std::string friendly(const sd_bus_error* e) {
   return e->message && *e->message ? e->message : n;
 }
 
-std::string address_from_path(const std::string& path) {
-  const size_t at = path.rfind("/dev_");
-  if (at == std::string::npos) return {};
-  std::string a = path.substr(at + 5);
-  std::replace(a.begin(), a.end(), '_', ':');
-  return a;
-}
-
 std::string hostname() {
   char h[256] = {0};
   if (gethostname(h, sizeof(h) - 1) != 0 || !h[0]) return "soundtester";
@@ -276,6 +227,15 @@ int append_metadata(sd_bus_message* m, const BtPlayerInfo& p) {
 bool is_error(const sd_bus_error* e, const char* name) {
   return e && e->name && strcmp(e->name, name) == 0;
 }
+
+// An sd_bus_error that frees itself. It is one, so `&e` goes wherever sd-bus wants an error and
+// its name and message read as ever.
+struct BusError : sd_bus_error {
+  BusError() : sd_bus_error(SD_BUS_ERROR_NULL) {}
+  ~BusError() { sd_bus_error_free(this); }
+  BusError(const BusError&) = delete;
+  BusError& operator=(const BusError&) = delete;
+};
 
 }  // namespace
 
@@ -315,10 +275,12 @@ std::string bt_pick_adapter(const std::vector<BtAdapterId>& adapters, const std:
   return {};
 }
 
-std::string bt_device_path(const std::string& adapter_path, const std::string& address) {
-  std::string a = bt_address_upper(address);
-  std::replace(a.begin(), a.end(), ':', '_');
-  return adapter_path + "/dev_" + a;
+std::string bt_device_address(const std::string& path) {
+  const size_t at = path.rfind("/dev_");
+  if (at == std::string::npos) return {};
+  std::string a = path.substr(at + 5);
+  std::replace(a.begin(), a.end(), '_', ':');
+  return a;
 }
 
 std::string bt_pcm_name(const std::string& address) {
@@ -367,6 +329,8 @@ bool bt_player_command(const std::string& in, std::string* method) {
 }
 
 // ---- The agent's open requests and the sd-bus callbacks -----------------------------------------
+
+void BtManager::SlotUnref::operator()(sd_bus_slot* s) const { sd_bus_slot_unref(s); }
 
 struct BtManager::Pending {
   sd_bus_message* msg = nullptr;  // held open until answered; null for a display-only request
@@ -578,9 +542,7 @@ void BtManager::run() {
     int timeout_ms = 100;  // the timers in tick() are this coarse, and need be no finer
     uint64_t until = 0;
     if (sd_bus_get_timeout(bus_, &until) >= 0 && until != UINT64_MAX) {
-      timespec ts{};
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      const uint64_t now_us = static_cast<uint64_t>(ts.tv_sec) * 1000000ull + ts.tv_nsec / 1000;
+      const uint64_t now_us = mono_ns() / 1000;
       const uint64_t left_ms = until > now_us ? (until - now_us + 999) / 1000 : 0;
       timeout_ms = static_cast<int>(std::min<uint64_t>(left_ms, 100));
     }
@@ -604,13 +566,17 @@ bool BtManager::open_bus() {
   }
   sd_bus_set_method_call_timeout(bus_, kCallTimeoutUs);
 
-  r = sd_bus_add_object_vtable(bus_, &agent_slot_, kAgentPath, "org.bluez.Agent1",
-                               BtBus::agent_vtable(), this);
+  sd_bus_slot* slot = nullptr;
+  r = sd_bus_add_object_vtable(bus_, &slot, kAgentPath, "org.bluez.Agent1", BtBus::agent_vtable(),
+                               this);
+  agent_slot_.reset(slot);
   if (r < 0) LOG_WARN("bluetooth: cannot export the pairing agent: {}", strerror(-r));
   if (local_.poll) {
     local_info_ = local_.poll(mono_ns());
-    r = sd_bus_add_object_vtable(bus_, &player_slot_, kPlayerPath, kMprisIface,
-                                 BtBus::player_vtable(), this);
+    slot = nullptr;
+    r = sd_bus_add_object_vtable(bus_, &slot, kPlayerPath, kMprisIface, BtBus::player_vtable(),
+                                 this);
+    player_slot_.reset(slot);
     if (r < 0) LOG_WARN("bluetooth: cannot export the media player: {}", strerror(-r));
   }
 
@@ -618,7 +584,7 @@ bool BtManager::open_bus() {
                       sd_bus_message_handler_t fn) {
     sd_bus_slot* slot = nullptr;
     if (sd_bus_match_signal(bus_, &slot, sender, path, iface, member, fn, this) >= 0)
-      match_slots_.push_back(slot);
+      match_slots_.emplace_back(slot);
   };
   // Everything either service says is a reason to look again; the reads are cheap and the
   // debounce in tick() keeps a scan's flood of them to a few re-reads a second.
@@ -639,10 +605,9 @@ void BtManager::close_bus() {
   clear_request(false);
   // Calls still out are dropped with the bus, replies and all: none of those pairings is running.
   started_here_.clear();
-  for (sd_bus_slot* s : match_slots_) sd_bus_slot_unref(s);
   match_slots_.clear();
-  if (agent_slot_) agent_slot_ = sd_bus_slot_unref(agent_slot_);
-  if (player_slot_) player_slot_ = sd_bus_slot_unref(player_slot_);
+  agent_slot_.reset();
+  player_slot_.reset();
   player_registered_ = false;
   if (bus_) bus_ = sd_bus_flush_close_unref(bus_);
   agent_registered_ = false;
@@ -670,9 +635,13 @@ void BtManager::tick() {
     LOG_INFO("bluetooth: scan stopped after {} s", kBtScanS);
     stop_scan();
   }
-  if ((persist_at_ns_ && now >= persist_at_ns_) || (persist_late_ns_ && now >= persist_late_ns_)) {
-    if (persist_at_ns_ && now >= persist_at_ns_) persist_at_ns_ = 0;
-    else persist_late_ns_ = 0;
+  auto due = [now](uint64_t& at) {
+    if (!at || now < at) return false;
+    at = 0;
+    return true;
+  };
+  // One copy a tick: two timers due together are taken a tick apart.
+  if (due(persist_at_ns_) || due(persist_late_ns_)) {
     std::function<void()> hook;
     {
       std::lock_guard<std::mutex> lk(m_);
@@ -684,7 +653,7 @@ void BtManager::tick() {
 
 void BtManager::refresh() {
   if (bluez_owner_.empty()) {
-    sd_bus_error e = SD_BUS_ERROR_NULL;
+    BusError e;
     sd_bus_message* reply = nullptr;
     if (sd_bus_call_method(bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
                            "org.freedesktop.DBus", "GetNameOwner", &e, &reply, "s", kBluez) >= 0) {
@@ -692,7 +661,6 @@ void BtManager::refresh() {
       if (sd_bus_message_read(reply, "s", &owner) >= 0 && owner) bluez_owner_ = owner;
     }
     sd_bus_message_unref(reply);
-    sd_bus_error_free(&e);
   }
 
   auto managed = [this](const char* service, const char* path, json* out, sd_bus_error* e) {
@@ -705,7 +673,7 @@ void BtManager::refresh() {
   };
 
   json objs;
-  sd_bus_error e = SD_BUS_ERROR_NULL;
+  BusError e;
   if (!managed(kBluez, "/", &objs, &e)) {
     available_ = false;
     devices_.clear();
@@ -715,11 +683,9 @@ void BtManager::refresh() {
     } else {
       set_error(std::string("BlueZ: ") + (e.message ? e.message : "no answer"));
     }
-    sd_bus_error_free(&e);
     publish();
     return;
   }
-  sd_bus_error_free(&e);
   if (!agent_registered_) register_agent();
 
   std::vector<BtAdapterId> adapters;
@@ -834,10 +800,9 @@ void BtManager::refresh() {
   // bluez-alsa's PCMs say which of those devices are carrying audio, and in which direction. It is
   // optional: without it pairing still works, there is just nothing to play to.
   json pcms;
-  sd_bus_error pe = SD_BUS_ERROR_NULL;
+  BusError pe;
   const bool had_audio = audio_;
   audio_ = managed(kBluealsa, "/org/bluealsa", &pcms, &pe);
-  sd_bus_error_free(&pe);
   if (audio_ != had_audio) {
     LOG_INFO("bluetooth: bluez-alsa {}", audio_ ? "is up" : "is not running — no audio links");
   }
@@ -952,26 +917,24 @@ void BtManager::reconcile_adapter() {
   }
   const std::string alias = s.name.empty() ? hostname() : s.name;
   if (adapter_.name != alias) {
-    sd_bus_error e = SD_BUS_ERROR_NULL;
+    BusError e;
     if (sd_bus_set_property(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "Alias", &e, "s",
                             alias.c_str()) < 0) {
       err = friendly(&e);
       fail("the name");
     }
-    sd_bus_error_free(&e);
   }
   if (adapter_.pairable != s.pairable &&
       !set_bool(adapter_.path, kAdapterIface, "Pairable", s.pairable, &err)) {
     fail("Pairable");
   }
   if (adapter_.discoverable_timeout_s != s.discoverable_timeout_s) {
-    sd_bus_error e = SD_BUS_ERROR_NULL;
+    BusError e;
     if (sd_bus_set_property(bus_, kBluez, adapter_.path.c_str(), kAdapterIface,
                             "DiscoverableTimeout", &e, "u", s.discoverable_timeout_s) < 0) {
       err = friendly(&e);
       fail("DiscoverableTimeout");
     }
-    sd_bus_error_free(&e);
   }
   // A refusal is usually BlueZ being busy with the same thing — powering up as it starts, say — so
   // try again on the next read rather than leave the adapter wherever it ended up. Once everything
@@ -982,21 +945,21 @@ void BtManager::reconcile_adapter() {
 }
 
 void BtManager::register_agent() {
-  sd_bus_error e = SD_BUS_ERROR_NULL;
-  int r = sd_bus_call_method(bus_, kBluez, "/org/bluez", "org.bluez.AgentManager1",
-                             "RegisterAgent", &e, nullptr, "os", kAgentPath, kAgentCapability);
-  if (r < 0 && !is_error(&e, "org.bluez.Error.AlreadyExists")) {
-    LOG_WARN("bluetooth: cannot register the pairing agent: {}", friendly(&e));
-    sd_bus_error_free(&e);
-    return;
+  {
+    BusError e;
+    if (sd_bus_call_method(bus_, kBluez, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent",
+                           &e, nullptr, "os", kAgentPath, kAgentCapability) < 0 &&
+        !is_error(&e, "org.bluez.Error.AlreadyExists")) {
+      LOG_WARN("bluetooth: cannot register the pairing agent: {}", friendly(&e));
+      return;
+    }
   }
-  sd_bus_error_free(&e);
   // The default agent is the one BlueZ asks about pairings nobody started from a client: a phone
   // pairing with us. Without this those would be refused.
-  r = sd_bus_call_method(bus_, kBluez, "/org/bluez", "org.bluez.AgentManager1",
-                         "RequestDefaultAgent", &e, nullptr, "o", kAgentPath);
-  if (r < 0) LOG_WARN("bluetooth: not the default agent: {}", friendly(&e));
-  sd_bus_error_free(&e);
+  BusError e;
+  if (sd_bus_call_method(bus_, kBluez, "/org/bluez", "org.bluez.AgentManager1",
+                         "RequestDefaultAgent", &e, nullptr, "o", kAgentPath) < 0)
+    LOG_WARN("bluetooth: not the default agent: {}", friendly(&e));
   agent_registered_ = true;
   LOG_INFO("bluetooth: pairing agent registered ({})", kAgentCapability);
 }
@@ -1005,7 +968,7 @@ void BtManager::register_agent() {
 // skip buttons. It drops it by itself when we leave the bus, and BlueZ restarting drops it too.
 void BtManager::register_player() {
   sd_bus_message* m = nullptr;
-  sd_bus_error e = SD_BUS_ERROR_NULL;
+  BusError e;
   const BtPlayerInfo& p = local_info_;
   int r = sd_bus_message_new_method_call(bus_, &m, kBluez, adapter_.path.c_str(), "org.bluez.Media1",
                                          "RegisterPlayer");
@@ -1035,7 +998,6 @@ void BtManager::register_player() {
     player_error_ = err;
   }
   if (player_registered_) player_error_.clear();
-  sd_bus_error_free(&e);
   sd_bus_message_unref(m);
 }
 
@@ -1072,11 +1034,10 @@ bool BtManager::set_bool(const std::string& path, const char* iface, const char*
     if (err) *err = "no bus";
     return false;
   }
-  sd_bus_error e = SD_BUS_ERROR_NULL;
+  BusError e;
   const int r = sd_bus_set_property(bus_, kBluez, path.c_str(), iface, prop, &e, "b",
                                     static_cast<int>(v));
   if (r < 0 && err) *err = friendly(&e);
-  sd_bus_error_free(&e);
   dirty_ = true;
   return r >= 0;
 }
@@ -1104,12 +1065,11 @@ void BtManager::schedule_persist_after_pairing() {
 
 void BtManager::start_scan() {
   if (!bus_ || !available_) return;
-  sd_bus_error e = SD_BUS_ERROR_NULL;
   // BR/EDR only: A2DP does not run over LE, and an LE scan in a busy room lists every beacon,
   // watch and phone advertisement in range under a random address.
-  sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "SetDiscoveryFilter", &e,
-                     nullptr, "a{sv}", 1, "Transport", "s", "bredr");
-  sd_bus_error_free(&e);
+  sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "SetDiscoveryFilter",
+                     nullptr, nullptr, "a{sv}", 1, "Transport", "s", "bredr");
+  BusError e;
   const int r = sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface,
                                    "StartDiscovery", &e, nullptr, "");
   if (r < 0 && !is_error(&e, "org.bluez.Error.InProgress")) {
@@ -1119,17 +1079,14 @@ void BtManager::start_scan() {
     scan_until_ns_ = mono_ns() + s_to_ns(kBtScanS);
     LOG_INFO("bluetooth: scanning");
   }
-  sd_bus_error_free(&e);
   dirty_ = true;
 }
 
 void BtManager::stop_scan() {
   scan_until_ns_ = 0;
   if (!bus_ || !available_) return;
-  sd_bus_error e = SD_BUS_ERROR_NULL;
-  sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "StopDiscovery", &e,
+  sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "StopDiscovery", nullptr,
                      nullptr, "");
-  sd_bus_error_free(&e);
   dirty_ = true;
 }
 
@@ -1167,27 +1124,26 @@ void BtManager::call_device(const std::string& path, const char* method, const c
   sd_bus_slot_set_destroy_callback(slot, [](void* p) { delete static_cast<BtBus::AsyncOp*>(p); });
   sd_bus_slot_set_floating(slot, 1);
   sd_bus_slot_unref(slot);
-  LOG_INFO("bluetooth: {} {}", method, address_from_path(path));
+  LOG_INFO("bluetooth: {} {}", method, bt_device_address(path));
   set_device_state(path, busy, "");
 }
 
 void BtManager::call_quiet(const std::string& dev_path, const std::string& path,
                           const char* iface, const char* method) {
   if (!bus_) return;
-  sd_bus_error e = SD_BUS_ERROR_NULL;
+  BusError e;
   if (sd_bus_call_method(bus_, kBluez, path.c_str(), iface, method, &e, nullptr, "") < 0) {
     set_device_state(dev_path, "", std::string(method) + ": " + friendly(&e));
   } else {
-    LOG_INFO("bluetooth: {} {}", method, address_from_path(dev_path));
+    LOG_INFO("bluetooth: {} {}", method, bt_device_address(dev_path));
   }
-  sd_bus_error_free(&e);
   dirty_ = true;
 }
 
 void BtManager::on_reply(const std::string& path, const std::string& method,
                          sd_bus_message* reply) {
   const sd_bus_error* e = sd_bus_message_get_error(reply);
-  const std::string addr = address_from_path(path);
+  const std::string addr = bt_device_address(path);
   if (method == "Pair") {
     started_here_.erase(path);
     // A device that was already paired is simply connected.
@@ -1300,7 +1256,7 @@ int BtManager::agent_call(sd_bus_message* m, const char* member) {
 
   switch (bt_agent_policy(ask)) {
     case BtVerdict::Accept: {
-      LOG_INFO("bluetooth: {} {} — accepted", what, address_from_path(path));
+      LOG_INFO("bluetooth: {} {} — accepted", what, bt_device_address(path));
       if (ask != BtAsk::Service) schedule_persist_after_pairing();
       if (ask == BtAsk::Pin) {
         const std::string pin = here && !started->second.empty() ? started->second : "0000";
@@ -1321,7 +1277,7 @@ void BtManager::hold_request(sd_bus_message* m, BtAsk ask, const std::string& ki
                              const std::string& dev_path, const std::string& passkey) {
   // BlueZ asks one thing at a time; a new question means the old one is moot.
   clear_request(true);
-  auto* p = new Pending;
+  auto p = std::make_unique<Pending>();
   p->msg = m ? sd_bus_message_ref(m) : nullptr;
   p->ask = ask;
   p->dev_path = dev_path;
@@ -1330,25 +1286,24 @@ void BtManager::hold_request(sd_bus_message* m, BtAsk ask, const std::string& ki
   p->req.kind = kind;
   p->req.passkey = passkey;
   const BtDeviceInfo* d = find_path(dev_path);
-  p->req.address = d ? d->address : address_from_path(dev_path);
+  p->req.address = d ? d->address : bt_device_address(dev_path);
   p->req.name = d ? d->name : std::string{};
   if (p->req.name.empty() && bus_) {
     // A device that has never been scanned is not in the last read; its name is still known.
     char* alias = nullptr;
-    sd_bus_error e = SD_BUS_ERROR_NULL;
+    BusError e;
     if (sd_bus_get_property_string(bus_, kBluez, dev_path.c_str(), kDeviceIface, "Alias", &e,
                                    &alias) >= 0 && alias) {
       p->req.name = alias;
     }
     free(alias);
-    sd_bus_error_free(&e);
   }
   if (p->req.name.empty()) p->req.name = p->req.address;
-  pending_ = p;
   if (m) {
     LOG_INFO("bluetooth: {} ({}) asks to {} — waiting for an answer in the console", p->req.name,
              p->req.address, kind);
   }
+  pending_ = std::move(p);
   publish();
 }
 
@@ -1360,8 +1315,7 @@ void BtManager::clear_request(bool reply_rejected) {
     }
     sd_bus_message_unref(pending_->msg);
   }
-  delete pending_;
-  pending_ = nullptr;
+  pending_.reset();
   publish();
 }
 
@@ -1444,12 +1398,15 @@ void BtManager::scan(bool on) {
   });
 }
 
+bool BtManager::refuse_if_stopped(std::string* err) const {
+  if (running_.load()) return false;
+  if (err) *err = "Bluetooth is not running";
+  return true;
+}
+
 bool BtManager::device_action(const std::string& address, Action action, const std::string& pin,
                               std::string* err) {
-  if (!running_.load()) {
-    if (err) *err = "Bluetooth is not running";
-    return false;
-  }
+  if (refuse_if_stopped(err)) return false;
   const std::string addr = bt_address_upper(address);
   std::string path;
   {
@@ -1482,16 +1439,15 @@ bool BtManager::device_action(const std::string& address, Action action, const s
         call_device(path, "Disconnect", "disconnecting", kBtConnectTimeoutS);
         break;
       case Action::Remove: {
-        sd_bus_error e = SD_BUS_ERROR_NULL;
+        BusError e;
         if (sd_bus_call_method(bus_, kBluez, adapter_.path.c_str(), kAdapterIface, "RemoveDevice",
                                &e, nullptr, "o", path.c_str()) < 0) {
           set_device_state(path, "", "cannot forget it: " + friendly(&e));
         } else {
-          LOG_INFO("bluetooth: forgot {}", address_from_path(path));
+          LOG_INFO("bluetooth: forgot {}", bt_device_address(path));
           dev_state_.erase(path);
           schedule_persist();
         }
-        sd_bus_error_free(&e);
         dirty_ = true;
         break;
       }
@@ -1500,31 +1456,27 @@ bool BtManager::device_action(const std::string& address, Action action, const s
   return true;
 }
 
-// The device's path and one of its parts, looked up by address under the lock, for a handler that
-// has to say 404 before it posts anything.
-static bool find_device(const std::vector<BtDeviceInfo>& devs, const std::string& address,
-                        BtDeviceInfo* out) {
+// A device by address, in a list read under the lock: for a handler that has to say 404 before it
+// posts anything, and for the lookups by address. Null when there is none.
+static const BtDeviceInfo* find_device(const std::vector<BtDeviceInfo>& devs,
+                                       const std::string& address) {
   const std::string addr = bt_address_upper(address);
-  for (const BtDeviceInfo& d : devs) {
-    if (d.address != addr) continue;
-    *out = d;
-    return true;
-  }
-  return false;
+  for (const BtDeviceInfo& d : devs)
+    if (d.address == addr) return &d;
+  return nullptr;
 }
 
 bool BtManager::set_volume(const std::string& address, int volume, std::string* err) {
-  if (!running_.load()) {
-    if (err) *err = "Bluetooth is not running";
-    return false;
-  }
+  if (refuse_if_stopped(err)) return false;
   BtDeviceInfo d;
   {
     std::lock_guard<std::mutex> lk(m_);
-    if (!find_device(status_.devices, address, &d)) {
+    const BtDeviceInfo* found = find_device(status_.devices, address);
+    if (!found) {
       if (err) *err = "no such device";
       return false;
     }
+    d = *found;
   }
   if (d.transport_path.empty() || d.volume < 0) {
     if (err) *err = "no volume: the device has no audio link, or no absolute volume";
@@ -1533,7 +1485,7 @@ bool BtManager::set_volume(const std::string& address, int volume, std::string* 
   const uint16_t v = static_cast<uint16_t>(std::clamp(volume, 0, 127));
   post([this, d, v] {
     if (!bus_) return;
-    sd_bus_error e = SD_BUS_ERROR_NULL;
+    BusError e;
     if (sd_bus_set_property(bus_, kBluez, d.transport_path.c_str(), "org.bluez.MediaTransport1",
                             "Volume", &e, "q", v) < 0) {
       // BlueZ only tells a device about a volume change it has asked to be told about; a phone
@@ -1543,7 +1495,6 @@ bool BtManager::set_volume(const std::string& address, int volume, std::string* 
                                   : friendly(&e);
       set_device_state(d.path, "", "cannot set the volume: " + why);
     }
-    sd_bus_error_free(&e);
     dirty_ = true;
   });
   return true;
@@ -1551,10 +1502,7 @@ bool BtManager::set_volume(const std::string& address, int volume, std::string* 
 
 bool BtManager::player_command(const std::string& address, const std::string& command,
                                std::string* err) {
-  if (!running_.load()) {
-    if (err) *err = "Bluetooth is not running";
-    return false;
-  }
+  if (refuse_if_stopped(err)) return false;
   std::string method;
   if (!bt_player_command(command, &method)) {
     if (err) *err = "command must be play, pause, stop, next or previous";
@@ -1563,10 +1511,12 @@ bool BtManager::player_command(const std::string& address, const std::string& co
   BtDeviceInfo d;
   {
     std::lock_guard<std::mutex> lk(m_);
-    if (!find_device(status_.devices, address, &d)) {
+    const BtDeviceInfo* found = find_device(status_.devices, address);
+    if (!found) {
       if (err) *err = "no such device";
       return false;
     }
+    d = *found;
   }
   if (!d.player.present) {
     if (err) *err = "no media player: the device is not playing to this one";
@@ -1584,10 +1534,7 @@ bool BtManager::player_command(const std::string& address, const std::string& co
 }
 
 bool BtManager::answer(uint64_t id, bool accept, const std::string& value, std::string* err) {
-  if (!running_.load()) {
-    if (err) *err = "Bluetooth is not running";
-    return false;
-  }
+  if (refuse_if_stopped(err)) return false;
   auto done = std::make_shared<std::promise<std::string>>();
   std::future<std::string> result = done->get_future();
   post([this, id, accept, value, done] {
@@ -1641,46 +1588,40 @@ bool BtManager::answer(uint64_t id, bool accept, const std::string& value, std::
   return true;
 }
 
-bool BtManager::capture_source(std::string* address, std::string* name, unsigned* rate,
-                               unsigned* channels) const {
-  std::lock_guard<std::mutex> lk(m_);
+// Of the devices with a link that way present, the one connected most recently; null with none.
+static const BtDeviceInfo* latest(const std::vector<BtDeviceInfo>& devs,
+                                  BtPcmInfo BtDeviceInfo::*link) {
   const BtDeviceInfo* best = nullptr;
-  for (const BtDeviceInfo& d : status_.devices) {
-    if (!d.capture.present) continue;
-    if (!best || d.capture.sequence > best->capture.sequence) best = &d;
+  for (const BtDeviceInfo& d : devs) {
+    if (!(d.*link).present) continue;
+    if (!best || (d.*link).sequence > (best->*link).sequence) best = &d;
   }
-  if (!best || !status_.running) return false;
-  *address = best->address;
-  *name = best->name;
-  *rate = best->capture.rate;
-  *channels = best->capture.channels;
-  return true;
+  return best;
+}
+
+std::optional<BtSource> BtManager::capture_source() const {
+  std::lock_guard<std::mutex> lk(m_);
+  const BtDeviceInfo* best = latest(status_.devices, &BtDeviceInfo::capture);
+  if (!best || !status_.running) return std::nullopt;
+  return BtSource{best->address, best->name, best->capture.rate, best->capture.channels};
 }
 
 std::string BtManager::latest_sink() const {
   std::lock_guard<std::mutex> lk(m_);
-  const BtDeviceInfo* best = nullptr;
-  for (const BtDeviceInfo& d : status_.devices) {
-    if (!d.playback.present) continue;
-    if (!best || d.playback.sequence > best->playback.sequence) best = &d;
-  }
+  const BtDeviceInfo* best = latest(status_.devices, &BtDeviceInfo::playback);
   return best ? best->address : std::string{};
 }
 
 std::string BtManager::device_name(const std::string& address) const {
-  const std::string addr = bt_address_upper(address);
   std::lock_guard<std::mutex> lk(m_);
-  for (const BtDeviceInfo& d : status_.devices)
-    if (d.address == addr) return d.name;
-  return {};
+  const BtDeviceInfo* d = find_device(status_.devices, address);
+  return d ? d->name : std::string{};
 }
 
 BtPcmInfo BtManager::playback_of(const std::string& address) const {
-  const std::string addr = bt_address_upper(address);
   std::lock_guard<std::mutex> lk(m_);
-  for (const BtDeviceInfo& d : status_.devices)
-    if (d.address == addr) return d.playback;
-  return {};
+  const BtDeviceInfo* d = find_device(status_.devices, address);
+  return d ? d->playback : BtPcmInfo{};
 }
 
 void BtManager::on_bonds_changed(std::function<void()> fn) {

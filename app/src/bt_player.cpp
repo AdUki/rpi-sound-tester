@@ -11,6 +11,8 @@ namespace st {
 
 namespace {
 
+constexpr const char* kBtTesterArtist = "Sound Tester";
+
 // The order next and previous walk in. Inputs are not in it: a speaker's button cannot know which
 // one is plugged into anything.
 constexpr uint32_t kCycle[] = {
@@ -82,6 +84,18 @@ bool same_source(const SinkControl& s) {
   return true;
 }
 
+// One step through the signals, +1 or -1, on both channels of the output.
+void bt_tester_step(SinkControl& s, int dir) {
+  const uint32_t cur = s.outputs[0].source.load();
+  int at = -1;
+  for (int i = 0; i < kCycleLen; ++i)
+    if (kCycle[i] == cur) at = i;
+  // From an input, next starts the cycle at its beginning and previous at its end.
+  if (at < 0) at = dir > 0 ? -1 : 0;
+  const int to = ((at + (dir > 0 ? 1 : -1)) % kCycleLen + kCycleLen) % kCycleLen;
+  for (unsigned c = 0; c < kWidth; ++c) s.outputs[c].source.store(kCycle[to]);
+}
+
 }  // namespace
 
 std::string bt_tester_title(const SinkControl& s) {
@@ -101,17 +115,6 @@ const char* bt_tester_status(const SinkControl& s) {
   for (unsigned c = 0; c < kWidth; ++c)
     if (!s.outputs[c].mute.load()) return "playing";
   return "paused";
-}
-
-void bt_tester_step(SinkControl& s, int dir) {
-  const uint32_t cur = s.outputs[0].source.load();
-  int at = -1;
-  for (int i = 0; i < kCycleLen; ++i)
-    if (kCycle[i] == cur) at = i;
-  // From an input, next starts the cycle at its beginning and previous at its end.
-  if (at < 0) at = dir > 0 ? -1 : 0;
-  const int to = ((at + (dir > 0 ? 1 : -1)) % kCycleLen + kCycleLen) % kCycleLen;
-  for (unsigned c = 0; c < kWidth; ++c) s.outputs[c].source.store(kCycle[to]);
 }
 
 BtTesterPlayer::BtTesterPlayer(const Control& ctl, SinkControl& sink,

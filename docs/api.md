@@ -22,6 +22,10 @@ unknown input, output, sink, channel or Bluetooth device, and any unanswered `/a
 (`no such endpoint: GET /api/status; see GET /api`); **409** does not fit the current state; **503**
 what it needs is not running or not ready.
 
+**Numbers** in paths and query strings are read strictly: decimal, the whole value, no leading space
+or `+`, no trailing junk (`?bitrate=abc`, `?cur_x=12x`, `/api/inputs/+3` are errors, not 0). A sample
+index (`start`, `len`, `cur_x`, …) may carry a fraction, which is dropped (`1200.5` is 1200).
+
 ### `GET /api`
 This document as HTML (built from `api.md`); also static `/api.html`.
 

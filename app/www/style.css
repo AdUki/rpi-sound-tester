@@ -435,12 +435,10 @@ button.on { background: var(--good); border-color: var(--good); color: #05170f; 
 #freeze { min-width: 6.5rem; }
 
 /* Play/Pause reuses the button styling; a fixed min keeps the label swap from resizing the
-   Capture group, and it goes green while the view is following the live edge. */
-#playpause { min-width: 4.5rem; }
-#playpause.playing { color: var(--good); }
-/* Same for the Listen button's Play/Stop swap. */
-#playcap { min-width: 4.5rem; }
-#playcap.playing { color: var(--good); }
+   Capture group, and it goes green while the view is following the live edge. Same for the
+   Listen button's Play/Stop swap. */
+#playpause, #playcap { min-width: 4.5rem; }
+#playpause.playing, #playcap.playing { color: var(--good); }
 
 /* Measure ends the Delay box, at its right edge, after the result. */
 #measurewrap { margin-left: auto; }

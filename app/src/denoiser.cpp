@@ -13,7 +13,7 @@ namespace st {
 
 unsigned denoise_fft_size(unsigned rate) {
   const long up = std::lround(std::log2(std::max(1u, rate) / 48000.0));
-  return kDenoiseFftAt48k << std::max(0L, std::min(up, 4L));
+  return kDenoiseFftAt48k << std::clamp(up, 0L, 4L);
 }
 
 DenoisePlan::DenoisePlan(unsigned r)

@@ -264,6 +264,18 @@ inline constexpr size_t kNetDisplacedMax = 64;
 // trailing ring read at n - delay — while the sender writes a delay ahead of playout, so the
 // live span is about twice the delay. This has to clear 2 * kNetDelayMaxMs with room over.
 inline constexpr unsigned kNetTimelineMs = 6000;
+// That depth in frames at `rate`, rounded up to a power of two (the timeline indexes by mask).
+inline size_t net_timeline_frames(double rate) {
+  const size_t want = static_cast<size_t>(rate * kNetTimelineMs / 1000.0);
+  size_t p = 1;
+  while (p < want) p <<= 1;
+  return p;
+}
+// The furthest ahead of playout a write may land: half the timeline, the other half being the
+// trailing ring read's.
+inline uint64_t net_timeline_max_lead(double rate) {
+  return static_cast<uint64_t>(rate * kNetTimelineMs / 2000.0);
+}
 
 // How long the lead measurement is averaged over before it steers the converter, and how far the
 // lead may wander before the stream is simply re-anchored instead. At the trim's authority a
@@ -305,11 +317,6 @@ inline constexpr unsigned kMaxSinks = 8;
 // any of them, and a device is offered those of them it accepts.
 inline constexpr unsigned kSinkRateDefault = 48000;
 inline constexpr unsigned kSinkRates[] = {32000, 44100, 48000, 88200, 96000, 176400, 192000};
-inline constexpr bool sink_rate_ok(unsigned r) {
-  for (unsigned x : kSinkRates)
-    if (x == r) return true;
-  return false;
-}
 
 // Handoff ring, in engine frames: 2^16 is 0.68 s at 96 kHz, 2 MB pinned at 8 channels. The reader
 // sits a few periods behind the writer, so this only has to outlast a stall of its thread.
@@ -437,6 +444,7 @@ inline constexpr double kGenieWatchMergeMs = 2.0;  // one sender's channels: eve
 inline constexpr uint64_t kPingWinGuard = 64;      // trim off the next emission -> one ping per window
 inline constexpr uint64_t kPingMinWindow = 4096;   // a ping this near the buffer end can't be trusted
 inline constexpr float kPingMinPeak = 0.05f;       // below this the correlation is noise, not an arrival
+inline constexpr double kSpeedOfSound = 343.0;     // m/s: a measured lag as a distance (lag_m)
 
 // GET /api/genie/sync mode=sliding (music, radio, anything that is not the tester's ping): windows
 // across the snapshot, each xcorr'd on its own. At most this many per call, spread evenly, so a

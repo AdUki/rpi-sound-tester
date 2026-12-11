@@ -9,14 +9,13 @@
 
 #include "constants.h"
 
+#include "util/strings.h"
+
 namespace st {
 
 namespace {
 
-bool has_hdmi(std::string s) {
-  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-  return s.find("hdmi") != std::string::npos;
-}
+bool has_hdmi(const std::string& s) { return ascii_lower(s).find("hdmi") != std::string::npos; }
 
 // The id of card number `card`, or "".
 std::string card_id_of(int card) {
@@ -87,10 +86,8 @@ std::string pcm_device_id(const std::string& alsa_name) {
   }
   // "CARD=x,DEV=n", "x,n" or "x", in any mix.
   std::string card, dev = "0";
-  size_t pos = 0;
-  for (int field = 0; pos <= s.size(); ++field) {
-    const size_t comma = s.find(',', pos);
-    std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+  int field = 0;
+  for (const std::string& tok : split(s, ',')) {
     if (tok.compare(0, 5, "CARD=") == 0) {
       card = tok.substr(5);
     } else if (tok.compare(0, 4, "DEV=") == 0) {
@@ -100,11 +97,10 @@ std::string pcm_device_id(const std::string& alsa_name) {
     } else if (field == 1) {
       dev = tok;
     }
-    if (comma == std::string::npos) break;
-    pos = comma + 1;
+    ++field;
   }
   if (card.empty() || dev.empty()) return {};
-  if (std::all_of(card.begin(), card.end(), [](unsigned char c) { return std::isdigit(c); })) {
+  if (all_digits(card)) {
     card = card_id_of(std::atoi(card.c_str()));
     if (card.empty()) return {};
   }

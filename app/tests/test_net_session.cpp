@@ -819,7 +819,7 @@ void test_a_free_channel_can_be_forgotten() {
     const std::vector<float> chunk(kNetPacketFrames, 0.25f);
     const uint64_t reader = 40 * kTestPeriod;
     NetTestAccess::distribute(tx.s, chunk.data(), chunk.size(), reader + 4 * kTestPeriod, reader,
-                              static_cast<uint64_t>(kRate * kNetTimelineMs / 2000.0));
+                              net_timeline_max_lead(kRate));
     CHECK(net.channel_connected(0));
     CHECK(!net.forget_channel(0));
     CHECK(net.channel_in_use(0));
@@ -894,7 +894,7 @@ void test_a_packet_must_clear_the_guard() {
     const std::vector<float> chunk(kNetPacketFrames, 0.25f);
     const uint64_t reader = 40 * kTestPeriod;
     const uint64_t guard = 2ull * period;
-    const uint64_t max_lead = static_cast<uint64_t>(kRate * kNetTimelineMs / 2000.0);
+    const uint64_t max_lead = net_timeline_max_lead(kRate);
 
     NetTestAccess::distribute(tx.s, chunk.data(), chunk.size(), reader + guard - 1, reader,
                               max_lead);

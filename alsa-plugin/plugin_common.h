@@ -193,6 +193,15 @@ static inline int st_cfg_real(const char *id, const char *want, snd_config_t *n,
   return 1;
 }
 
+/* A stream `name` (NULL: none) the wire has room for, or -EINVAL with the reason. */
+static inline int st_cfg_check_name(const char *name, const char *tag) {
+  if (name && strlen(name) > ST_NET_MAX_STREAM_NAME) {
+    SNDERR("%s: name must be at most %u characters", tag, ST_NET_MAX_STREAM_NAME);
+    return -EINVAL;
+  }
+  return 0;
+}
+
 /* alsa-lib puts these in every device node. Skipping "hint" is load-bearing: without it every
  * device that advertises itself in `aplay -L` fails to open with "Unknown field hint". */
 static inline int st_cfg_boilerplate(const char *id) {

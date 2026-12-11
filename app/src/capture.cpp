@@ -19,12 +19,6 @@ namespace st {
 
 namespace {
 
-size_t next_pow2(size_t n) {
-  size_t p = 1;
-  while (p < n) p <<= 1;
-  return p;
-}
-
 // Never leave the box with less than this much room, whatever the operator asks for.
 constexpr uint64_t kMemHeadroomBytes = 64ull * 1024 * 1024;
 

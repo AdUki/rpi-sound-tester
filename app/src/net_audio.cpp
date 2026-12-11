@@ -220,6 +220,16 @@ struct NetAudioServer::Channel {
   // The clock when it was last let go (0: never, or forgotten since), for forget_released().
   uint64_t released_ns = 0;
 
+  // What a stream leaves that the next one on the channel must not inherit: its audio, and the
+  // servo's and the meter's state.
+  void reset_stream_stats() {
+    timeline.reset();
+    peak_milli.store(0);
+    lead_avg.store(0);
+    resyncs.store(0);
+    lead_valid.store(false);
+  }
+
   // Caller holds m.
   std::string device_locked() const {
     if (!name.empty() && name != "alsa-plugin") return name;
@@ -229,17 +239,16 @@ struct NetAudioServer::Channel {
 };
 
 namespace {
-size_t timeline_frames(double rate) {
-  size_t want = static_cast<size_t>(rate * kNetTimelineMs / 1000.0);
-  size_t p = 1;
-  while (p < want) p <<= 1;
-  return p;
+// Audio arrived within kNetStreamingNs of `now`. A packet after `now` was read (heard > now) is as
+// live as it gets, not 584 years old.
+bool streaming(uint64_t heard, uint64_t now) {
+  return heard != 0 && (heard >= now || now - heard < kNetStreamingNs);
 }
 }  // namespace
 
 NetAudioServer::NetAudioServer(Control& ctl, double rate, unsigned period, Clock& clock)
     : ctl_(ctl), rate_(rate), guard_frames_(2ull * period), clock_(clock) {
-  const size_t frames = timeline_frames(rate);
+  const size_t frames = net_timeline_frames(rate);
   const unsigned n = st::channels().net;
   chans_.reserve(n);
   for (unsigned c = 0; c < n; ++c) {
@@ -326,13 +335,6 @@ void NetAudioServer::set_error(const std::string& e) {
 std::string NetAudioServer::last_error() const {
   std::lock_guard<std::mutex> lock(err_m_);
   return last_error_;
-}
-
-unsigned NetAudioServer::connected_count() const {
-  unsigned n = 0;
-  for (const auto& c : chans_)
-    if (c->claimed.load()) ++n;
-  return n;
 }
 
 int NetAudioServer::claim_channels(unsigned want, const std::string& ip, unsigned count,
@@ -529,15 +531,11 @@ int NetAudioServer::claim_channels(unsigned want, const std::string& ip, unsigne
 }
 
 void NetAudioServer::release_channels(unsigned base, unsigned count) {
+  // The bypass went with the stream; the channels are ordinary again, and their gain applies.
+  set_bypass(base, count, false);
   for (unsigned i = 0; i < count; ++i) {
     Channel& c = *chans_[base + i];
-    c.timeline.reset();
-    c.peak_milli.store(0);
-    c.lead_avg.store(0);
-    c.resyncs.store(0);
-    c.lead_valid.store(false);
-    // The bypass went with the stream; the channel is ordinary again, and its gain applies.
-    ctl_.inputs[st::channels().net_base() + base + i].bypass.store(false);
+    c.reset_stream_stats();
     {
       std::lock_guard<std::mutex> lock(c.m);
       c.last_device = c.device_locked();  // remembered for the console and for the next claim
@@ -584,8 +582,13 @@ void NetAudioServer::label_channels(unsigned base, unsigned count, const std::st
       c.transport = transport;
     }
     c.timeline.reset();
-    ctl_.inputs[st::channels().net_base() + base + i].bypass.store(false);
   }
+  set_bypass(base, count, false);
+}
+
+void NetAudioServer::set_bypass(unsigned base, unsigned count, bool v) {
+  for (unsigned i = 0; i < count && base + i < this->count(); ++i)
+    ctl_.inputs[st::channels().net_base() + base + i].bypass.store(v);
 }
 
 void NetAudioServer::accept_loop() {
@@ -632,260 +635,242 @@ void NetAudioServer::accept_loop() {
   }
 }
 
-void NetAudioServer::Session::reject(uint32_t code) {
+bool NetAudioServer::Session::send_ack(uint32_t code) {
   uint8_t ack[ST_HELLO_ACK_BYTES] = {0};
   st_put_u32(ack + ST_ACK_O_PROTO, kNetProtoVersion);
   st_put_u32(ack + ST_ACK_O_STATUS, code);
   st_put_u32(ack + ST_ACK_O_RATE, static_cast<uint32_t>(srv.rate_));
-  send_msg(fd, ST_MSG_HELLO_ACK, ack, sizeof(ack));
+  if (code == ST_HELLO_OK) {
+    st_put_u32(ack + ST_ACK_O_CHANNEL, static_cast<uint32_t>(base));
+    st_put_u32(ack + ST_ACK_O_MAX_LEAD, static_cast<uint32_t>(net_timeline_max_lead(srv.rate_)));
+    st_put_u32(ack + ST_ACK_O_COUNT, channels);
+  }
+  return send_msg(fd, ST_MSG_HELLO_ACK, ack, sizeof(ack));
 }
 
 bool NetAudioServer::Session::hello(const uint8_t* p, uint32_t len, const sockaddr_in& addr) {
+  if (base >= 0 || len < ST_HELLO_FIXED) return false;
+  if (st_get_u32(p + ST_HELLO_O_MAGIC) != ST_NET_MAGIC ||
+      st_get_u32(p + ST_HELLO_O_PROTO) != kNetProtoVersion) {
+    send_ack(ST_HELLO_BAD_PROTO);
+    return false;
+  }
+  if (!srv.ctl_.net.enabled.load()) {
+    send_ack(ST_HELLO_DISABLED);
+    return false;
+  }
+  // 0 means "tell me yours" — the ack always carries the card's rate, and the sender's own
+  // rate arrives later in FORMAT once its application has settled on one.
+  const uint32_t rate = st_get_u32(p + ST_HELLO_O_RATE);
+  if (rate != 0 && rate != static_cast<uint32_t>(srv.rate_)) {
+    LOG_WARN("net: {} wants {} Hz, the card is at {} Hz", peer, rate, srv.rate_);
+    send_ack(ST_HELLO_BAD_RATE);
+    return false;
+  }
+  const uint16_t ch_count = st_get_u16(p + ST_HELLO_O_CHANNELS);
+  if (st_get_u32(p + ST_HELLO_O_FORMAT) != ST_FMT_S32_LE || ch_count == 0 ||
+      ch_count > srv.count()) {
+    send_ack(ST_HELLO_BAD_FORMAT);
+    return false;
+  }
+  channels = ch_count;
 
-      if (base >= 0 || len < ST_HELLO_FIXED) return false;
-      if (st_get_u32(p + ST_HELLO_O_MAGIC) != ST_NET_MAGIC ||
-          st_get_u32(p + ST_HELLO_O_PROTO) != kNetProtoVersion) {
-        reject(ST_HELLO_BAD_PROTO);
-        return false;
-      }
-      if (!srv.ctl_.net.enabled.load()) {
-        reject(ST_HELLO_DISABLED);
-        return false;
-      }
-      // 0 means "tell me yours" — the ack always carries the card's rate, and the sender's own
-      // rate arrives later in FORMAT once its application has settled on one.
-      const uint32_t rate = st_get_u32(p + ST_HELLO_O_RATE);
-      if (rate != 0 && rate != static_cast<uint32_t>(srv.rate_)) {
-        LOG_WARN("net: {} wants {} Hz, the card is at {} Hz", peer, rate, srv.rate_);
-        reject(ST_HELLO_BAD_RATE);
-        return false;
-      }
-      const uint16_t ch_count = st_get_u16(p + ST_HELLO_O_CHANNELS);
-      if (st_get_u32(p + ST_HELLO_O_FORMAT) != ST_FMT_S32_LE || ch_count == 0 ||
-          ch_count > srv.count()) {
-        reject(ST_HELLO_BAD_FORMAT);
-        return false;
-      }
-      channels = ch_count;
+  std::string name;
+  uint64_t instance = 0;
+  std::string mac;
+  const uint32_t nlen = st_get_u32(p + ST_HELLO_O_NAME_LEN);
+  if (nlen && nlen <= len - ST_HELLO_FIXED) {
+    name.assign(reinterpret_cast<const char*>(p + ST_HELLO_FIXED),
+                std::min<uint32_t>(nlen, ST_NET_MAX_NAME));
+    // Before the claim: which stream this is decides where a returning one is put.
+    char sname[ST_NET_MAX_STREAM_NAME + 1];
+    if (st_get_trailing_str(p, len, ST_HELLO_FIXED + nlen, sname, sizeof(sname)))
+      stream = sname;
+    instance = st_get_hello_instance(p, len, ST_HELLO_FIXED + nlen);
+    uint8_t m[ST_HELLO_MAC_BYTES];
+    if (st_get_hello_mac(p, len, ST_HELLO_FIXED + nlen, m)) mac = mac_string(m);
+  }
 
-      std::string name;
-      uint64_t instance = 0;
-      std::string mac;
-      const uint32_t nlen = st_get_u32(p + ST_HELLO_O_NAME_LEN);
-      if (nlen && nlen <= len - ST_HELLO_FIXED) {
-        name.assign(reinterpret_cast<const char*>(p + ST_HELLO_FIXED),
-                    std::min<uint32_t>(nlen, ST_NET_MAX_NAME));
-        // Before the claim: which stream this is decides where a returning one is put.
-        char sname[ST_NET_MAX_STREAM_NAME + 1];
-        if (st_get_trailing_str(p, len, ST_HELLO_FIXED + nlen, sname, sizeof(sname)))
-          stream = sname;
-        instance = st_get_hello_instance(p, len, ST_HELLO_FIXED + nlen);
-        uint8_t m[ST_HELLO_MAC_BYTES];
-        if (st_get_hello_mac(p, len, ST_HELLO_FIXED + nlen, m)) mac = mac_string(m);
-      }
+  const uint16_t want = port_channel >= 0
+                            ? static_cast<uint16_t>(port_channel)
+                            : st_get_u16(p + ST_HELLO_O_WANT_CH);
+  base = srv.claim_channels(want, ip, channels, stream, instance, fd, mac);
+  if (base < 0) {
+    send_ack(base == kClaimTaken ? ST_HELLO_TAKEN : ST_HELLO_BUSY);
+    base = -1;
+    return false;
+  }
+  last_audio_ns = srv.clock_.now_ns();
 
-      const uint16_t want = port_channel >= 0
-                                ? static_cast<uint16_t>(port_channel)
-                                : st_get_u16(p + ST_HELLO_O_WANT_CH);
-      base = srv.claim_channels(want, ip, channels, stream, instance, fd, mac);
-      if (base < 0) {
-        reject(base == kClaimTaken ? ST_HELLO_TAKEN : ST_HELLO_BUSY);
-        base = -1;
-        return false;
-      }
-      last_audio_ns = srv.clock_.now_ns();
+  // Mixable until this stream's FORMAT says otherwise; the last holder may have declared the
+  // opposite.
+  srv.label_channels(static_cast<unsigned>(base), channels, peer, name, "net");
 
-      for (unsigned i = 0; i < channels; ++i) {
-        NetAudioServer::Channel& c = *srv.chans_[base + i];
-        {
-          std::lock_guard<std::mutex> lock(c.m);
-          c.peer = peer;
-          c.name = name;
-          c.host.clear();
-          c.transport = "net";
-        }
-        c.timeline.reset();
-        // Mixable until this stream's FORMAT says otherwise; the last holder may have declared
-        // the opposite.
-        srv.ctl_.inputs[st::channels().net_base() + base + i].bypass.store(false);
-      }
+  if (!send_ack(ST_HELLO_OK)) return false;
 
-      uint8_t ack[ST_HELLO_ACK_BYTES] = {0};
-      st_put_u32(ack + ST_ACK_O_PROTO, kNetProtoVersion);
-      st_put_u32(ack + ST_ACK_O_STATUS, ST_HELLO_OK);
-      st_put_u32(ack + ST_ACK_O_RATE, static_cast<uint32_t>(srv.rate_));
-      st_put_u32(ack + ST_ACK_O_CHANNEL, static_cast<uint32_t>(base));
-      st_put_u32(ack + ST_ACK_O_MAX_LEAD, static_cast<uint32_t>(srv.rate_ * kNetTimelineMs / 2000.0));
-      st_put_u32(ack + ST_ACK_O_COUNT, channels);
-      if (!send_msg(fd, ST_MSG_HELLO_ACK, ack, sizeof(ack))) return false;
+  LOG_INFO("net: {} ({}{}{}{}{}) took {} channel(s) from {} — input{} {}", peer,
+           name.empty() ? "anonymous" : name, stream.empty() ? "" : ", stream ", stream,
+           mac.empty() ? "" : ", ", mac, channels, base, channels > 1 ? "s" : "",
+           st::channels().net_base() + base);
 
-      LOG_INFO("net: {} ({}{}{}{}{}) took {} channel(s) from {} — input{} {}", peer,
-               name.empty() ? "anonymous" : name, stream.empty() ? "" : ", stream ", stream,
-               mac.empty() ? "" : ", ", mac, channels, base, channels > 1 ? "s" : "",
-               st::channels().net_base() + base);
-
-      // Ask who this address belongs to on a thread of its own. A resolver with nothing to talk
-      // to blocks for seconds, and for all of them this session would not notice its socket being
-      // shut down: a reopened output would wait on the run, or be refused it. The fd is closed only
-      // after this thread is joined, so while it is still the run's holder the run is still ours.
-      lookup = std::thread([this, addr] {
-        const std::string host = reverse_lookup(addr);
-        if (host.empty()) return;
-        for (unsigned i = 0; i < channels; ++i) {
-          NetAudioServer::Channel& c = *srv.chans_[base + i];
-          std::lock_guard<std::mutex> lock(c.m);
-          if (c.holder_fd == fd) c.host = host;
-        }
-      });
-      return true;
+  // Ask who this address belongs to on a thread of its own. A resolver with nothing to talk
+  // to blocks for seconds, and for all of them this session would not notice its socket being
+  // shut down: a reopened output would wait on the run, or be refused it. The fd is closed only
+  // after this thread is joined, so while it is still the run's holder the run is still ours.
+  lookup = std::thread([this, addr] {
+    const std::string host = reverse_lookup(addr);
+    if (host.empty()) return;
+    for (unsigned i = 0; i < channels; ++i) {
+      NetAudioServer::Channel& c = *srv.chans_[base + i];
+      std::lock_guard<std::mutex> lock(c.m);
+      if (c.holder_fd == fd) c.host = host;
+    }
+  });
+  return true;
 }
 
 bool NetAudioServer::Session::format(const uint8_t* p, uint32_t len) {
+  if (len < ST_FORMAT_BYTES) return false;
+  const uint32_t r = st_get_u32(p + ST_FMT_O_RATE);
+  const uint32_t f = st_get_u32(p + ST_FMT_O_FORMAT);
+  const uint32_t nch = st_get_u32(p + ST_FMT_O_CHANNELS);
+  const uint32_t enc = st_get_u32(p + ST_FMT_O_ENCODING);
+  const uint32_t sflags = st_get_u32(p + ST_FMT_O_FLAGS);
+  if (r < ST_RATE_MIN || r > ST_RATE_MAX || st_fmt_bytes(f) == 0 || nch != channels ||
+      (enc != ST_ENC_PCM && enc != ST_ENC_VORBIS)) {
+    LOG_WARN("net: {} declared an unusable format ({} Hz, fmt {}, {} ch, enc {})", peer, r, f,
+             nch, enc);
+    return false;
+  }
+  wire_fmt = f;
+  wire_bytes = st_fmt_bytes(f);
+  src_rate = r;
+  encoding = enc;
+  if (encoding != ST_ENC_VORBIS) vorbis.clear();
+  // A rate or format change restarts the stream: the converter's history is of the old rate
+  // and the output position no longer means anything.
+  std::string aerr;
+  if (!feed.configure(base, channels, src_rate, &aerr)) {
+    LOG_WARN("net: {} cannot be resampled ({} Hz -> {} Hz): {}", peer, r, srv.rate_, aerr);
+    return false;
+  }
+  expect_pos = 0;
+  static const char* const kFmtNames[] = {"S32_LE", "S16_LE", "S24_3LE", "FLOAT_LE"};
+  srv.describe_channels(static_cast<unsigned>(base), channels, f < 4 ? kFmtNames[f] : "",
+                        encoding == ST_ENC_VORBIS ? "vorbis" : "pcm");
 
-      if (len < ST_FORMAT_BYTES) return false;
-      const uint32_t r = st_get_u32(p + ST_FMT_O_RATE);
-      const uint32_t f = st_get_u32(p + ST_FMT_O_FORMAT);
-      const uint32_t nch = st_get_u32(p + ST_FMT_O_CHANNELS);
-      const uint32_t enc = st_get_u32(p + ST_FMT_O_ENCODING);
-      const uint32_t sflags = st_get_u32(p + ST_FMT_O_FLAGS);
-      if (r < ST_RATE_MIN || r > ST_RATE_MAX || st_fmt_bytes(f) == 0 || nch != channels ||
-          (enc != ST_ENC_PCM && enc != ST_ENC_VORBIS)) {
-        LOG_WARN("net: {} declared an unusable format ({} Hz, fmt {}, {} ch, enc {})", peer, r, f,
-                 nch, enc);
-        return false;
-      }
-      wire_fmt = f;
-      wire_bytes = st_fmt_bytes(f);
-      src_rate = r;
-      encoding = enc;
-      if (encoding != ST_ENC_VORBIS) vorbis.clear();
-      // A rate or format change restarts the stream: the converter's history is of the old rate
-      // and the output position no longer means anything.
-      std::string aerr;
-      if (!feed.configure(base, channels, src_rate, &aerr)) {
-        LOG_WARN("net: {} cannot be resampled ({} Hz -> {} Hz): {}", peer, r, srv.rate_, aerr);
-        return false;
-      }
-      expect_pos = 0;
-      static const char* const kFmtNames[] = {"S32_LE", "S16_LE", "S24_3LE", "FLOAT_LE"};
-      srv.describe_channels(static_cast<unsigned>(base), channels, f < 4 ? kFmtNames[f] : "",
-                            encoding == ST_ENC_VORBIS ? "vorbis" : "pcm");
+  // In FORMAT rather than the HELLO: it is a property of the stream, and one machine may
+  // offer a volume-controlled PCM and an un-mixable one.
+  const bool no_mixer = (sflags & ST_STREAM_F_NO_MIXER) != 0;
+  srv.set_bypass(static_cast<unsigned>(base), channels, no_mixer);
 
-      // In FORMAT rather than the HELLO: it is a property of the stream, and one machine may
-      // offer a volume-controlled PCM and an un-mixable one.
-      const bool no_mixer = (sflags & ST_STREAM_F_NO_MIXER) != 0;
-      for (unsigned i = 0; i < channels; ++i)
-        srv.ctl_.inputs[st::channels().net_base() + base + i].bypass.store(no_mixer);
-
-      LOG_INFO("net: {} sends {} Hz {} x{}ch{}{}", peer, r,
-               encoding == ST_ENC_VORBIS ? "vorbis" : "pcm", nch,
-               r == static_cast<uint32_t>(srv.rate_) ? "" : " (resampled)",
-               no_mixer ? ", mixer bypassed" : "");
-      return true;
+  LOG_INFO("net: {} sends {} Hz {} x{}ch{}{}", peer, r,
+           encoding == ST_ENC_VORBIS ? "vorbis" : "pcm", nch,
+           r == static_cast<uint32_t>(srv.rate_) ? "" : " (resampled)",
+           no_mixer ? ", mixer bypassed" : "");
+  return true;
 }
 
 bool NetAudioServer::Session::codec_init(const uint8_t* p, uint32_t len) {
+  if (len < ST_CODEC_FIXED) return false;
+  const uint32_t count = st_get_u32(p + ST_CODEC_O_COUNT);
+  if (count == 0 || count > ST_CODEC_MAX_PACKETS) return false;
 
-      if (len < ST_CODEC_FIXED) return false;
-      const uint32_t count = st_get_u32(p + ST_CODEC_O_COUNT);
-      if (count == 0 || count > ST_CODEC_MAX_PACKETS) return false;
+  std::vector<std::vector<uint8_t>> headers;
+  size_t off = ST_CODEC_FIXED;
+  bool bad = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (off + 4 > len) { bad = true; break; }
+    const uint32_t plen = st_get_u32(p + off);
+    off += 4;
+    if (plen > len || off + plen > len) { bad = true; break; }
+    headers.emplace_back(p + off, p + off + plen);
+    off += plen;
+  }
+  if (bad) {
+    LOG_WARN("net: {} sent a malformed codec header block", peer);
+    return false;
+  }
 
-      std::vector<std::vector<uint8_t>> headers;
-      size_t off = ST_CODEC_FIXED;
-      bool bad = false;
-      for (uint32_t i = 0; i < count; ++i) {
-        if (off + 4 > len) { bad = true; break; }
-        const uint32_t plen = st_get_u32(p + off);
-        off += 4;
-        if (plen > len || off + plen > len) { bad = true; break; }
-        headers.emplace_back(p + off, p + off + plen);
-        off += plen;
-      }
-      if (bad) {
-        LOG_WARN("net: {} sent a malformed codec header block", peer);
-        return false;
-      }
-
-      std::string verr;
-      if (!vorbis.init(headers, &verr)) {
-        LOG_WARN("net: {} — {}", peer, verr);
-        return false;
-      }
-      if (vorbis.channels() != static_cast<int>(channels)) {
-        LOG_WARN("net: {} encoded {} channels but base {}", peer, vorbis.channels(), channels);
-        return false;
-      }
-      // The encoder's own rate is what the decoder emits, so it, not the declared one, is what
-      // the converter has to be told about.
-      src_rate = static_cast<unsigned>(vorbis.rate());
-      std::string aerr;
-      if (!feed.configure(base, channels, src_rate, &aerr)) {
-        LOG_WARN("net: {} cannot be resampled from {} Hz: {}", peer, src_rate, aerr);
-        return false;
-      }
-      expect_pos = 0;
-      LOG_INFO("net: {} vorbis {} Hz x{}ch", peer, src_rate, vorbis.channels());
-      return true;
+  std::string verr;
+  if (!vorbis.init(headers, &verr)) {
+    LOG_WARN("net: {} — {}", peer, verr);
+    return false;
+  }
+  if (vorbis.channels() != static_cast<int>(channels)) {
+    LOG_WARN("net: {} encoded {} channels but base {}", peer, vorbis.channels(), channels);
+    return false;
+  }
+  // The encoder's own rate is what the decoder emits, so it, not the declared one, is what
+  // the converter has to be told about.
+  src_rate = static_cast<unsigned>(vorbis.rate());
+  std::string aerr;
+  if (!feed.configure(base, channels, src_rate, &aerr)) {
+    LOG_WARN("net: {} cannot be resampled from {} Hz: {}", peer, src_rate, aerr);
+    return false;
+  }
+  expect_pos = 0;
+  LOG_INFO("net: {} vorbis {} Hz x{}ch", peer, src_rate, vorbis.channels());
+  return true;
 }
 
 bool NetAudioServer::Session::audio(const uint8_t* p, uint32_t len) {
+  if (len < ST_AUDIO_FIXED) return false;
+  const uint64_t pos = st_get_u64(p + ST_AUDIO_O_POS);
+  const uint32_t frames = st_get_u32(p + ST_AUDIO_O_FRAMES);
+  if (frames == 0 || frames > kNetMaxPacketFrames ||
+      (encoding == ST_ENC_PCM &&
+       ST_AUDIO_FIXED + 1ull * wire_bytes * frames * channels > len)) {
+    LOG_WARN("net: {} sent a malformed audio packet ({} frames x {} ch x {} B, {} bytes)", peer,
+             frames, channels, wire_bytes, len);
+    return false;
+  }
 
-      if (len < ST_AUDIO_FIXED) return false;
-      const uint64_t pos = st_get_u64(p + ST_AUDIO_O_POS);
-      const uint32_t frames = st_get_u32(p + ST_AUDIO_O_FRAMES);
-      if (frames == 0 || frames > kNetMaxPacketFrames ||
-          (encoding == ST_ENC_PCM &&
-           ST_AUDIO_FIXED + 1ull * wire_bytes * frames * channels > len)) {
-        LOG_WARN("net: {} sent a malformed audio packet ({} frames x {} ch x {} B, {} bytes)", peer,
-                 frames, channels, wire_bytes, len);
-        return false;
+  const uint8_t* samples = p + ST_AUDIO_FIXED;
+
+  // Into interleaved float, which is what the converter wants and what the rest of the path
+  // works in. Whether that means unpacking a wire format or running a decoder is the only
+  // difference the encoding makes anywhere below this point.
+  in_il.clear();
+  if (encoding == ST_ENC_VORBIS) {
+    if (!vorbis.ready()) return true;  // audio before CODEC_INIT: nothing to decode it with
+    size_t off = 0;
+    while (off + 4 <= len - ST_AUDIO_FIXED) {
+      const uint32_t plen = st_get_u32(samples + off);
+      off += 4;
+      if (plen > len || off + plen > len - ST_AUDIO_FIXED) break;
+      std::string verr;
+      if (vorbis.decode(samples + off, plen, &in_il, &verr) == 0 && !verr.empty()) {
+        LOG_WARN("net: {} — {}", peer, verr);
       }
+      off += plen;
+    }
+    if (in_il.empty()) return true;  // the decoder is still priming
+  } else {
+    in_il.resize(static_cast<size_t>(frames) * channels);
+    for (size_t i = 0; i < in_il.size(); ++i)
+      in_il[i] = st_sample_to_float(samples + 1ull * wire_bytes * i, wire_fmt);
+  }
+  const size_t in_frames = in_il.size() / channels;
 
-      const uint8_t* samples = p + ST_AUDIO_FIXED;
+  const bool sender_jumped = expect_pos != 0 && pos != expect_pos;
+  if (sender_jumped) {
+    LOG_WARN("net: {} skipped {} frames — re-anchoring", peer,
+             static_cast<int64_t>(pos) - static_cast<int64_t>(expect_pos));
+  }
+  expect_pos = pos + frames;
+  feed.push(in_il.data(), in_frames, sender_jumped);
 
-      // Into interleaved float, which is what the converter wants and what the rest of the path
-      // works in. Whether that means unpacking a wire format or running a decoder is the only
-      // difference the encoding makes anywhere below this point.
-      in_il.clear();
-      if (encoding == ST_ENC_VORBIS) {
-        if (!vorbis.ready()) return true;  // audio before CODEC_INIT: nothing to decode it with
-        size_t off = 0;
-        while (off + 4 <= len - ST_AUDIO_FIXED) {
-          const uint32_t plen = st_get_u32(samples + off);
-          off += 4;
-          if (plen > len || off + plen > len - ST_AUDIO_FIXED) break;
-          std::string verr;
-          if (vorbis.decode(samples + off, plen, &in_il, &verr) == 0 && !verr.empty()) {
-            LOG_WARN("net: {} — {}", peer, verr);
-          }
-          off += plen;
-        }
-        if (in_il.empty()) return true;  // the decoder is still priming
-      } else {
-        in_il.resize(static_cast<size_t>(frames) * channels);
-        for (size_t i = 0; i < in_il.size(); ++i)
-          in_il[i] = st_sample_to_float(samples + 1ull * wire_bytes * i, wire_fmt);
-      }
-      const size_t in_frames = in_il.size() / channels;
-
-      const bool sender_jumped = expect_pos != 0 && pos != expect_pos;
-      if (sender_jumped) {
-        LOG_WARN("net: {} skipped {} frames — re-anchoring", peer,
-                 static_cast<int64_t>(pos) - static_cast<int64_t>(expect_pos));
-      }
-      expect_pos = pos + frames;
-      feed.push(in_il.data(), in_frames, sender_jumped);
-
-      // Report on a fixed cadence. Audio packets arrive every few milliseconds, so hanging the
-      // timer off them is both simple and reliable — no extra thread, and it stops on its own the
-      // moment a sender goes quiet, which is when there is nothing to report anyway.
-      const uint64_t now = srv.clock_.now_ns();
-      last_audio_ns = now;
-      if (now - last_status_ns >= ST_STATUS_INTERVAL_MS * 1000000ull) {
-        last_status_ns = now;
-        if (!status()) return false;
-      }
-      return true;
+  // Report on a fixed cadence. Audio packets arrive every few milliseconds, so hanging the
+  // timer off them is both simple and reliable — no extra thread, and it stops on its own the
+  // moment a sender goes quiet, which is when there is nothing to report anyway.
+  const uint64_t now = srv.clock_.now_ns();
+  last_audio_ns = now;
+  if (now - last_status_ns >= ST_STATUS_INTERVAL_MS * 1000000ull) {
+    last_status_ns = now;
+    if (!status()) return false;
+  }
+  return true;
 }
 
 // ---- Feed: a sender's anchor, servo and converter -------------------------------------------
@@ -921,7 +906,7 @@ void NetAudioServer::Feed::push(const float* il, size_t frames, bool jumped) {
         arrived, std::memory_order_relaxed);
 
   const uint64_t reader = srv_.reader_n_.load();
-  const uint64_t max_lead = static_cast<uint64_t>(srv_.rate_ * kNetTimelineMs / 2000.0);
+  const uint64_t max_lead = net_timeline_max_lead(srv_.rate_);
   const uint64_t delay = srv_.ctl_.net.delay_frames.load();
 
   // An INTERPOLATED reader position, not the raw one. reader_n_ only moves when the audio thread
@@ -1139,17 +1124,19 @@ void NetAudioServer::read_block(uint64_t n, size_t frames, uint64_t delay, float
   // Once per block: whether a run is streaming decides whether running dry is an underrun.
   const uint64_t now_ns = clock_.now_ns();
   std::array<bool, kMaxInputs> under{};  // this block's verdict, per channel
+  const unsigned net_base = st::channels().net_base();
+  const size_t stride = st::channels().total();
 
   for (unsigned c = 0; c < count(); ++c) {
     Channel& ch = *chans_[c];
-    float* lp = live + (st::channels().net_base() + c);
-    float* rp = ring + (st::channels().net_base() + c);
+    float* lp = live + (net_base + c);
+    float* rp = ring + (net_base + c);
 
     if (!ch.claimed.load(std::memory_order_relaxed)) {
       ch.under_prev = false;
-      for (size_t i = 0; i < frames; ++i) lp[i * st::channels().total()] = 0.0f;
+      for (size_t i = 0; i < frames; ++i) lp[i * stride] = 0.0f;
       if (ring != live)
-        for (size_t i = 0; i < frames; ++i) rp[i * st::channels().total()] = 0.0f;
+        for (size_t i = 0; i < frames; ++i) rp[i * stride] = 0.0f;
       continue;
     }
 
@@ -1165,8 +1152,7 @@ void NetAudioServer::read_block(uint64_t n, size_t frames, uint64_t delay, float
       // streaming: a sender that pauses or keeps its PCM open and silent runs dry by design.
       const uint64_t end = ch.timeline.write_end();
       const uint64_t heard = ch.last_audio_ns.load(std::memory_order_relaxed);
-      const bool streaming = heard != 0 && (heard >= now_ns || now_ns - heard < kNetStreamingNs);
-      under[c] = streaming && end != 0 && n + frames > end;
+      under[c] = streaming(heard, now_ns) && end != 0 && n + frames > end;
     }
     if (under[c]) {
       ch.underruns.fetch_add(1, std::memory_order_relaxed);
@@ -1176,13 +1162,13 @@ void NetAudioServer::read_block(uint64_t n, size_t frames, uint64_t delay, float
 
     // The live read must come first and must not clear, or the trailing read would find the
     // frames already gone.
-    ch.timeline.read(n, frames, lp, st::channels().total(), delay == 0);
+    ch.timeline.read(n, frames, lp, stride, delay == 0);
     if (ring == live) continue;
 
     if (n < delay) {
-      for (size_t i = 0; i < frames; ++i) rp[i * st::channels().total()] = 0.0f;
+      for (size_t i = 0; i < frames; ++i) rp[i * stride] = 0.0f;
     } else {
-      ch.timeline.read(n - delay, frames, rp, st::channels().total(), true);
+      ch.timeline.read(n - delay, frames, rp, stride, true);
     }
   }
 }
@@ -1367,18 +1353,14 @@ bool NetAudioServer::forget(unsigned c, uint64_t released_by_ns, bool only_relea
       return false;
     }
   }
-  ch.timeline.reset();
+  ch.reset_stream_stats();
   ch.frames_received.store(0);
   ch.late_drops.store(0);
   ch.range_drops.store(0);
   ch.underruns.store(0);
   ch.underrun_events.store(0);
   ch.connects.store(0);
-  ch.resyncs.store(0);
   ch.last_target.store(0);
-  ch.lead_avg.store(0);
-  ch.lead_valid.store(false);
-  ch.peak_milli.store(0);
   {
     std::lock_guard<std::mutex> lock(ch.m);
     ch.peer.clear();
@@ -1434,9 +1416,7 @@ std::vector<NetChannelStatus> NetAudioServer::status() const {
     s.peak = ch.peak_milli.load() / 1000.0f;
     s.rate = ch.src_rate.load();
     const uint64_t heard = ch.last_audio_ns.load();
-    // A packet after `now` was read (heard > now) is as live as it gets, not 584 years old.
-    const bool streaming =
-        s.connected && heard != 0 && (heard >= now || now - heard < kNetStreamingNs);
+    const bool live = s.connected && streaming(heard, now);
     if (s.connected) {
       s.connected_since_unix_ms = ch.connected_unix_ms.load();
       if (heard != 0) s.last_audio_ms_ago = heard >= now ? 0 : (now - heard) / 1000000ull;
@@ -1449,7 +1429,7 @@ std::vector<NetChannelStatus> NetAudioServer::status() const {
       std::lock_guard<std::mutex> lock(ch.m);
       s.format = ch.format;
       s.encoding = ch.encoding;
-      s.state = streaming ? "streaming"
+      s.state = live ? "streaming"
                 : s.connected ? "connected"
                 : !ch.last_ip.empty() || s.frames_received ? "disconnected" : "";
       s.peer = ch.peer;

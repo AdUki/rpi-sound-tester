@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -177,6 +178,9 @@ class ConfigStore {
  private:
   // The data partition is mounted read-only; only a save may briefly flip it.
   bool remount(bool writable, std::string* err) const;
+  // Runs `work` with the data partition remounted read-write, and puts it back read-only
+  // whatever `work` returned. False if the remount failed (`work` not run) or `work` did.
+  bool while_writable(std::string* err, const std::function<bool()>& work) const;
   bool is_mountpoint() const;
 
   std::string defaults_path_;

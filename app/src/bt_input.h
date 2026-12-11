@@ -48,7 +48,6 @@ class BtInput {
   // Both idempotent.
   void start();
   void stop();
-  bool running() const { return running_.load(); }
 
   BtInputStatus status() const;
 

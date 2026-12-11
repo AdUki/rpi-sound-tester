@@ -21,6 +21,11 @@ const $ = id => document.getElementById(id);
 const setText = (el, t) => { if (el && el.textContent !== t) el.textContent = t; };
 const setClass = (el, c) => { if (el && el.className !== c) el.className = c; };
 const setAttr = (el, k, v) => { if (el && el[k] !== v) el[k] = v; };
+// A control that exists and that the operator is not holding: a refresh may write it.
+const idle = x => x && document.activeElement !== x;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// One <option>; value and label are markup, so the caller escapes anything from the daemon.
+const opt = (v, label, extra = '') => `<option value="${v}"${extra}>${label}</option>`;
 // Replaces a <select>'s options only when the list itself changed.
 function setOptions(sel, html) {
   if (!sel || sel._opts === html) return;
@@ -119,6 +124,7 @@ function toast(msg) {
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => t.classList.remove('show'), 4000);
 }
+const toastErr = e => toast(e.message);
 
 let state = null;
 let rate = 96000;
@@ -562,7 +568,7 @@ function toggleListen(ch, side) {
 // then stop thinking about it.
 function initMonitorVolume() {
   const saved = parseFloat(lsGet('monitor_db'));
-  monitorDb = Number.isFinite(saved) ? Math.min(MON_MAX_DB, Math.max(MON_MIN_DB, saved)) : 0;
+  monitorDb = Number.isFinite(saved) ? clamp(saved, MON_MIN_DB, MON_MAX_DB) : 0;
 
   const sl = $('monvol');
   sl.min = MON_MIN_DB;
@@ -597,7 +603,7 @@ const latToSlider = ms =>
 
 function initMonitorLatency() {
   let ms = parseFloat(lsGet('monitor_latency_ms'));
-  ms = Number.isFinite(ms) ? Math.min(MON_LAT_MAX_MS, Math.max(MON_LAT_MIN_MS, ms)) : 150;
+  ms = Number.isFinite(ms) ? clamp(ms, MON_LAT_MIN_MS, MON_LAT_MAX_MS) : 150;
   monLatency = ms / 1000;
 
   const sl = $('monlat');
@@ -635,7 +641,7 @@ function initCodec() {
     listenCodec = (sel.value === 'opus' && opusAvailable) ? 'opus' : 'pcm';
     sel.value = listenCodec;
     lsSet('listen_codec', listenCodec);
-    post('/listen/codec', {codec: listenCodec}).catch(e => toast(e.message));
+    post('/listen/codec', {codec: listenCodec}).catch(toastErr);
     restartListeners();   // move any live listeners onto the new codec
     updateBitrateVisibility();
   };
@@ -649,7 +655,7 @@ function initCodec() {
   sl.onchange = () => {
     post('/listen/codec', {bitrate_kbps: parseInt(sl.value, 10)})
       .then(r => { listenBitrate = r.bitrate_kbps; sl.value = listenBitrate; setBitrateLabel(listenBitrate); })
-      .catch(e => toast(e.message));
+      .catch(toastErr);
   };
   updateBitrateVisibility();
 }
@@ -678,7 +684,7 @@ function restartListeners() {
 
 // ---------------------------------------------------------------- cards
 
-const dbToPct = db => Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+const dbToPct = db => clamp((db + 60) / 60 * 100, 0, 100);
 
 // Padded to a fixed width, because the card's layout must not depend on how many digits the
 // reading happens to have. .readout is white-space: pre so the padding survives.
@@ -720,8 +726,8 @@ function syncDelaySelects() {
   const shown = shownInputs().map(i => i + 1);   // 1-based, matching the option values
   const prevA = parseInt(xa.value, 10), prevB = parseInt(xb.value, 10);
   const opts = shown.length
-    ? shown.map(v => `<option value="${v}">${inputLabel(v - 1)}</option>`).join('')
-    : '<option value="">—</option>';
+    ? shown.map(v => opt(v, inputLabel(v - 1))).join('')
+    : opt('', '—');
   xa.innerHTML = opts;
   xb.innerHTML = opts;
   if (shown.length) {
@@ -742,8 +748,8 @@ function syncPlaySelect() {
   if (!sel) return;
   const shown = shownInputs();
   const prev = sel.value || lsGet('play_src') || 'pair';
-  setOptions(sel, (shown.length > 1 ? '<option value="pair">Delay pair, L | R</option>' : '') +
-    shown.map(i => `<option value="${i}">${inputLabel(i)}</option>`).join(''));
+  setOptions(sel, (shown.length > 1 ? opt('pair', 'Delay pair, L | R') : '') +
+    shown.map(i => opt(i, inputLabel(i))).join(''));
   if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   updatePlayButton();
 }
@@ -979,7 +985,7 @@ function buildInputs() {
     if (hasMute && $('imute' + c)) {
       $('imute' + c).checked = !!i.mute;
       $('imute' + c).onchange = e =>
-        put(`/inputs/${c}`, {mute: e.target.checked}).catch(err => toast(err.message));
+        put(`/inputs/${c}`, {mute: e.target.checked}).catch(toastErr);
     }
     if ($('idn' + c)) {
       $('idn' + c).value = $('idn' + c).dataset.cur = i.denoise || 'off';
@@ -998,28 +1004,31 @@ function buildInputs() {
     $('igain' + c).oninput = e => {
       const db = parseFloat(e.target.value);
       setInputGainLabel(c, db);
-      put(`/inputs/${c}`, {gain_db: db}).catch(err => toast(err.message));
+      put(`/inputs/${c}`, {gain_db: db}).catch(toastErr);
     };
     applyInputBypass(i);
   });
   wireAllBox($('inputs'));
   wireAllBox($('netinputs'));
   srcs.forEach(s => wireAllBox($('devin' + s.first)));
-  srcs.forEach(s => wireSyncBox($('devsync' + s.first), '/sources/' + encodeURIComponent(s.id), r => {
-    const i = (state.sources || []).findIndex(x => x.id === r.id);
-    if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
-  }));
+  srcs.forEach(s => wireSyncBox($('devsync' + s.first), '/sources/' + encodeURIComponent(s.id),
+    mergeSource));
   if (hasHw) srcs.forEach(s => {
     const p = 'devhw' + s.first;
     wireHwGain(p, '/sources/' + encodeURIComponent(s.id),
       () => ((state.sources || []).find(x => x.id === s.id) || {}).hw_gain, HW_GAIN_HELP.capture,
       r => {
-        const i = (state.sources || []).findIndex(x => x.id === r.id);
-        if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
+        mergeSource(r);
         applyHwGain(p, r.hw_gain, HW_GAIN_HELP.capture);
       });
     applyHwGain(p, s.hw_gain, HW_GAIN_HELP.capture);
   });
+}
+
+// Takes a device input's PUT reply into its entry in state.sources.
+function mergeSource(r) {
+  const i = (state.sources || []).findIndex(x => x.id === r.id);
+  if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
 }
 
 // `mixer off` on the sender: the device plays that stream exactly as it arrived, so the gain and
@@ -1088,18 +1097,18 @@ function setPingVariant(variant) {
 // already routed to it, so a saved routing keeps showing the truth instead of silently
 // collapsing to the first option.
 function optsFor(sel) {
-  return ['<option value="silence">Silence</option>']
+  return [opt('silence', 'Silence')]
     .concat([...Array(NIN).keys()]
       .filter(i => inputAvailable(i) || sel === 'in' + i)
-      .map(i => `<option value="in${i}">${inputLabel(i)}</option>`))
+      .map(i => opt('in' + i, inputLabel(i))))
     .concat([
-      '<option value="gensine">Sine</option>',
-      '<option value="gennoise">Noise</option>',
-      '<option value="ping:tick">Test: tick</option>',
-      '<option value="ping:bing">Test: bing</option>',
-      '<option value="ping:bong">Test: bong</option>',
-      '<option value="ping:buk">Test: buk (60 Hz tick)</option>',
-      '<option value="genmusic">Music</option>',
+      opt('gensine', 'Sine'),
+      opt('gennoise', 'Noise'),
+      opt('ping:tick', 'Test: tick'),
+      opt('ping:bing', 'Test: bing'),
+      opt('ping:bong', 'Test: bong'),
+      opt('ping:buk', 'Test: buk (60 Hz tick)'),
+      opt('genmusic', 'Music'),
     ])
     .join('');
 }
@@ -1111,7 +1120,7 @@ function buildOutputCards(el, outs, p, label, path) {
   el.innerHTML = outs.map(o => `
     <div class="card">
       <div class="chan-head">
-        <span class="chan-name">${label(o.ch)}${o.name ? ' — ' + o.name : ''}</span>
+        <span class="chan-name">${label(o.ch)}${o.name ? ' — ' + esc(o.name) : ''}</span>
         <button id="${p}id${o.ch}">Identify</button>
       </div>
       <label>Source <select id="${p}src${o.ch}" class="outsrc">${optsFor(sourceValue(o.source))}</select></label>
@@ -1281,9 +1290,8 @@ function applyHwGain(p, g, help) {
   const show = !!(g && g.controls && g.controls.length);
   setAttr(wrap, 'hidden', !show);
   if (!show) return;
-  if (document.activeElement !== sel) {
-    setOptions(sel, '<option value="">none</option>' +
-      g.controls.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join(''));
+  if (idle(sel)) {
+    setOptions(sel, opt('', 'none') + g.controls.map(c => opt(esc(c), esc(c))).join(''));
     setAttr(sel, 'value', g.control || '');
   }
   const on = g.control != null;
@@ -1389,7 +1397,7 @@ function buildSinkCards(sink, h) {
     const o = h.outputs.find(x => x.ch === ch);
     const p = o && o.position ? o.position : String(ch + 1);
     if (p === 'M') return 'Mono';
-    return SPEAKERS[p] ? `${p} <span class="muted small">${SPEAKERS[p]}</span>` : `Channel ${p}`;
+    return SPEAKERS[p] ? `${p} <span class="muted small">${SPEAKERS[p]}</span>` : `Channel ${esc(p)}`;
   };
   buildOutputCards($(sink.k + 'outs'), h.outputs, sink.card, label, sink.path);
 }
@@ -1430,14 +1438,12 @@ function buildSink(sink) {
 function syncSinkPickers(sink, h) {
   if (!h) return;
   const el = id => $(sink.k + id);
-  const idle = x => document.activeElement !== x;
 
   const rate = el('rate');
   if (idle(rate)) {
     const rates = h.rates && h.rates.length ? h.rates : [44100, 48000, 96000];
     const cap = sink.hdmi && isSurround(h.layout) ? SURROUND_MAX_RATE : Infinity;
-    setOptions(rate, rates.map(r =>
-      `<option value="${r}"${r > cap ? ' disabled' : ''}>${rateLabel(r)}</option>`).join(''));
+    setOptions(rate, rates.map(r => opt(r, rateLabel(r), r > cap ? ' disabled' : '')).join(''));
     setAttr(rate, 'value', String(h.sample_rate));
   }
 
@@ -1446,7 +1452,7 @@ function syncSinkPickers(sink, h) {
   setAttr(el('laywrap'), 'hidden', layouts.length < 2);
   const lay = el('layout');
   if (idle(lay)) {
-    setOptions(lay, layouts.map(l => `<option value="${l}">${layoutLabel(l)}</option>`).join(''));
+    setOptions(lay, layouts.map(l => opt(esc(l), esc(layoutLabel(l)))).join(''));
     if (h.layout) setAttr(lay, 'value', h.layout);
   }
 }
@@ -1461,7 +1467,7 @@ function applySink(sink, h) {
   const hadN = was && was.outputs ? was.outputs.length : -1;
   sinkState[sink.k] = h;
   const sync = $(sink.k + 'sync');
-  if (sync && document.activeElement !== sync && h.sync_delay_ms !== undefined) {
+  if (idle(sync) && h.sync_delay_ms !== undefined) {
     sync.value = sync.defaultValue = String(h.sync_delay_ms);
     sync.parentNode.title = syncTitle(h);
   }
@@ -1475,7 +1481,6 @@ function applySink(sink, h) {
 // Routing and mutes can change behind the console's back — a Bluetooth speaker's buttons do just
 // that — so the cards follow the status, except a control the operator is holding.
 function syncSinkCards(sink, h) {
-  const idle = x => x && document.activeElement !== x;
   h.outputs.forEach(o => {
     const src = $(sink.card + 'src' + o.ch), mute = $(sink.card + 'mute' + o.ch);
     if (idle(src)) setAttr(src, 'value', sourceValue(o.source));
@@ -1500,7 +1505,7 @@ function sinkTarget(sink, h) {
 function renderSink(sink, h) {
   const pill = $(sink.k + 'state'), detail = $(sink.k + 'detail'), on = $(sink.k + 'on');
   if (!h || !pill) return;
-  if (document.activeElement !== on) setAttr(on, 'checked', !!h.enabled);
+  if (idle(on)) setAttr(on, 'checked', !!h.enabled);
   if (!h.enabled) {
     setText(pill, h.present === false ? 'unplugged' : 'off');
     setClass(pill, 'pill');
@@ -1536,7 +1541,7 @@ const PEAK_FALL = 0.006;    // the peak-hold cap sinks this fraction of full sca
 // orange -> red as it climbs — a continuous level cue with no visible steps. v is normalised height
 // (0..1 over -100..0 dBFS); we interpolate the HSL hue linearly from 150 deg (green) down to 0 deg
 // (red), so the colour tracks height gradiently.
-const barColor = v => `hsl(${(1 - Math.max(0, Math.min(1, v))) * 150}, 65%, 52%)`;
+const barColor = v => `hsl(${(1 - clamp(v, 0, 1)) * 150}, 65%, 52%)`;
 
 // Fold one 240-bin spectrum message into SPEC_BARS bar targets. Max within each group, so a lone
 // tone still lights its whole bar; same dB->height mapping the old trace used (-100..0 dBFS -> 0..1).
@@ -1552,7 +1557,7 @@ function ingestSpectrum(ch, bins) {
     const k0 = Math.floor(i * per), k1 = Math.min(bins.length, Math.floor((i + 1) * per));
     let m = -Infinity;
     for (let k = k0; k < k1; k++) if (bins[k] > m) m = bins[k];
-    st.targ[i] = Math.max(0, Math.min(1, (m + 100) / 100));
+    st.targ[i] = clamp((m + 100) / 100, 0, 1);
   }
 }
 
@@ -1618,40 +1623,24 @@ function spectraTick() {
 
 function bindGenerators() {
   const g = state.generators;
-  const report = e => toast(e.message);
   $('sinefreq').value = g.sine.freq_hz;
-  $('sinelevel').value = g.sine.level_db;
-  $('sinelevelv').textContent = g.sine.level_db.toFixed(1);
   $('noisemode').value = g.noise.mode;
-  $('noiselevel').value = g.noise.level_db;
-  $('noiselevelv').textContent = g.noise.level_db.toFixed(1);
   $('pinginterval').value = g.ping.interval_s;
-  $('pinglevel').value = g.ping.level_db;
-  $('pinglevelv').textContent = g.ping.level_db.toFixed(1);
   // An older daemon has no music generator; leave the card inert rather than throw.
-  const music = g.music || {level_db: -20};
-  $('musiclevel').value = music.level_db;
-  $('musiclevelv').textContent = music.level_db.toFixed(1);
+  const levels = {sine: g.sine, noise: g.noise, ping: g.ping, music: g.music || {level_db: -20}};
+  for (const [name, gen] of Object.entries(levels)) {
+    const sl = $(name + 'level'), val = $(name + 'levelv');
+    sl.value = gen.level_db;
+    val.textContent = gen.level_db.toFixed(1);
+    sl.oninput = e => {
+      val.textContent = parseFloat(e.target.value).toFixed(1);
+      put('/generators/' + name, {level_db: parseFloat(e.target.value)}).catch(toastErr);
+    };
+  }
 
-  $('sinefreq').onchange = e => put('/generators/sine', {freq_hz: parseFloat(e.target.value)}).catch(report);
-  $('sinelevel').oninput = e => {
-    $('sinelevelv').textContent = parseFloat(e.target.value).toFixed(1);
-    put('/generators/sine', {level_db: parseFloat(e.target.value)}).catch(report);
-  };
-  $('noisemode').onchange = e => put('/generators/noise', {mode: e.target.value}).catch(report);
-  $('noiselevel').oninput = e => {
-    $('noiselevelv').textContent = parseFloat(e.target.value).toFixed(1);
-    put('/generators/noise', {level_db: parseFloat(e.target.value)}).catch(report);
-  };
-  $('pinginterval').onchange = e => put('/generators/ping', {interval_s: parseFloat(e.target.value)}).catch(report);
-  $('pinglevel').oninput = e => {
-    $('pinglevelv').textContent = parseFloat(e.target.value).toFixed(1);
-    put('/generators/ping', {level_db: parseFloat(e.target.value)}).catch(report);
-  };
-  $('musiclevel').oninput = e => {
-    $('musiclevelv').textContent = parseFloat(e.target.value).toFixed(1);
-    put('/generators/music', {level_db: parseFloat(e.target.value)}).catch(report);
-  };
+  $('sinefreq').onchange = e => put('/generators/sine', {freq_hz: parseFloat(e.target.value)}).catch(toastErr);
+  $('noisemode').onchange = e => put('/generators/noise', {mode: e.target.value}).catch(toastErr);
+  $('pinginterval').onchange = e => put('/generators/ping', {interval_s: parseFloat(e.target.value)}).catch(toastErr);
   // The 1 s ping poll is started (and stopped) with the live feed, not here.
 }
 
@@ -1682,7 +1671,7 @@ function refreshPings() {
     const el = $('pinglog');
     if (!el) return;
     el.innerHTML = list.slice(-8).reverse()
-      .map(p => `${p.variant} @ ${p.sample} (${(p.sample / rate).toFixed(3)} s)`).join('<br>')
+      .map(p => `${esc(p.variant)} @ ${p.sample} (${(p.sample / rate).toFixed(3)} s)`).join('<br>')
       || '<span class="muted">none yet</span>';
     // The in-range pings may only have loaded after the freeze (the list arrives on a 1 s poll);
     // measure any the snapshot now covers.
@@ -1765,7 +1754,7 @@ function forgetNetChannel(i) {
     netAvailable[i] = false;
     showNetChannels();
     if (tabActive('net')) refreshNet();
-  }).catch(err => toast(err.message));
+  }).catch(toastErr);
 }
 
 // Re-offers the source lists without rebuilding the output cards. buildOutputs() would redraw
@@ -1794,6 +1783,8 @@ function syncNetSection() {
 let netState = null;
 // Once the user types in the box, the 5 s poll stops overwriting the message under them.
 let netPollOwnsMsg = true;
+// PUT /net, keeping what the reply says in netState.
+const putNet = body => put('/net', body).then(r => { netState = Object.assign(netState || {}, r); return r; });
 
 function buildNet() {
   // Feature-detect, the same way initBufLen does: an older daemon has no /api/net at all, and a
@@ -1816,8 +1807,7 @@ function buildNet() {
     $('netcount').min = state.limits.net_inputs_min;
     $('netcount').max = state.limits.net_inputs_max;
     $('netcount').onchange = () => {
-      put('/net', {inputs: parseInt($('netcount').value, 10)}).then(r => {
-        netState = Object.assign(netState || {}, r);
+      putNet({inputs: parseInt($('netcount').value, 10)}).then(r => {
         renderNetCount(r.error);
       }).catch(e => { renderNetCount(e.message); });
     };
@@ -1825,12 +1815,11 @@ function buildNet() {
   }
 
   const push = () => {
-    put('/net', {
+    putNet({
       enabled: $('neten').checked,
       delay_ms: parseInt($('netdelay').value, 10),
       port: parseInt($('netport').value, 10),
     }).then(r => {
-      netState = Object.assign(netState || {}, r);
       // A bind that failed still returns 200 with the reason in `error`; say so rather than
       // leaving the checkbox looking as though it took.
       $('netmsg').textContent = r.error || '';
@@ -1843,8 +1832,7 @@ function buildNet() {
   $('netforget').onchange = () => {
     const v = parseInt($('netforget').value, 10);
     if (!(v >= 0)) return;
-    put('/net', {forget_after_min: v}).then(r => {
-      netState = Object.assign(netState || {}, r);
+    putNet({forget_after_min: v}).then(r => {
       $('netforget').value = r.forget_after_min;
     }).catch(e => { $('netmsg').textContent = e.message; });
   };
@@ -1856,7 +1844,7 @@ function buildNet() {
 function renderNetCount(err) {
   if (!netState || netState.inputs_configured === undefined) return;
   const running = netState.inputs, next = netState.inputs_configured;
-  if (document.activeElement !== $('netcount')) $('netcount').value = next;
+  if (idle($('netcount'))) $('netcount').value = next;
   const pending = running !== next;
   $('netrestart').hidden = !pending || !state.limits.restart;
   $('netcountmsg').textContent = err ? err
@@ -1905,11 +1893,11 @@ function refreshNet() {
   if (!(state.limits && state.limits.net)) return;
   api('/net').then(n => {
     netState = n;
-    if (document.activeElement !== $('neten')) $('neten').checked = n.enabled;
-    if (document.activeElement !== $('netdelay')) $('netdelay').value = n.delay_ms;
-    if (document.activeElement !== $('netport')) $('netport').value = n.port;
+    if (idle($('neten'))) $('neten').checked = n.enabled;
+    if (idle($('netdelay'))) $('netdelay').value = n.delay_ms;
+    if (idle($('netport'))) $('netport').value = n.port;
     $('netforget').closest('label').hidden = n.forget_after_min === undefined;
-    if (n.forget_after_min !== undefined && document.activeElement !== $('netforget'))
+    if (n.forget_after_min !== undefined && idle($('netforget')))
       $('netforget').value = n.forget_after_min;
     renderNetCount();
     if (!$('netmsg').textContent || netPollOwnsMsg) {
@@ -1989,7 +1977,7 @@ function buildBt() {
   $('bttab').hidden = !btHave();
   if (!btHave()) return;
   const send = body => put('/bluetooth', body).then(renderBt).catch(err => { toast(err.message); refreshBt(); });
-  const timeout = () => Math.max(0, Math.min(3600, parseInt($('btdisctime').value, 10) || 0));
+  const timeout = () => clamp(parseInt($('btdisctime').value, 10) || 0, 0, 3600);
   $('bten').onchange = e => send({enabled: e.target.checked});
   $('btname').onchange = e => send({name: e.target.value.trim()});
   $('btdisc').onchange = e => send({discoverable: e.target.checked, discoverable_timeout_s: timeout()});
@@ -1997,7 +1985,7 @@ function buildBt() {
   $('btpairable').onchange = e => send({pairable: e.target.checked});
   $('btscan').onclick = () =>
     post('/bluetooth/scan', {on: !(btState && btState.adapter.discovering)})
-      .then(() => setTimeout(refreshBt, 300)).catch(err => toast(err.message));
+      .then(() => setTimeout(refreshBt, 300)).catch(toastErr);
   $('btinen').onchange = e => put('/bluetooth/input', {enabled: e.target.checked})
     .then(refreshBt).catch(err => { toast(err.message); refreshBt(); });
   $('btoutdev').onchange = e => btPlayTo(e.target.value, false);
@@ -2065,7 +2053,7 @@ function btDeviceAction(addr, act) {
     delete btForgetArmed[addr];
     req = api(path, {method: 'DELETE'});
   }
-  if (req) req.then(() => setTimeout(refreshBt, 150)).catch(err => toast(err.message));
+  if (req) req.then(() => setTimeout(refreshBt, 150)).catch(toastErr);
 }
 
 // What a device is, in one word, from BlueZ's icon name or else from what it can do.
@@ -2082,8 +2070,6 @@ function btKind(d) {
   return '';
 }
 
-const btKhz = r => (r % 1000 ? (r / 1000).toFixed(1) : String(r / 1000)) + ' kHz';
-
 function btDeviceCard(d, target) {
   const busy = !!d.busy;
   const dis = busy ? ' disabled' : '';
@@ -2094,34 +2080,34 @@ function btDeviceCard(d, target) {
   ].join('');
   const audio = [];
   if (d.playback) {
-    audio.push(`playing to it · ${esc(d.playback.codec)} ${btKhz(d.playback.rate)} · ` +
+    audio.push(`playing to it · ${esc(d.playback.codec)} ${rateLabel(d.playback.rate)} · ` +
       `${d.playback.delay_ms.toFixed(0)} ms reported`);
   }
-  if (d.capture) audio.push(`streaming here · ${esc(d.capture.codec)} ${btKhz(d.capture.rate)}`);
+  if (d.capture) audio.push(`streaming here · ${esc(d.capture.codec)} ${rateLabel(d.capture.rate)}`);
 
   const acts = [];
   if (!d.paired) {
-    acts.push(`<button data-act="pair" data-addr="${d.address}" class="primary"${dis}>Pair</button>`);
+    acts.push(`<button data-act="pair" data-addr="${esc(d.address)}" class="primary"${dis}>Pair</button>`);
     // A PIN only matters for a device old enough to want one, which says so by failing without it.
     if (/PIN/.test(d.error)) {
-      acts.push(`<input type="text" class="btpin" data-addr="${d.address}" placeholder="PIN" maxlength="16">`);
+      acts.push(`<input type="text" class="btpin" data-addr="${esc(d.address)}" placeholder="PIN" maxlength="16">`);
     }
   } else if (d.connected) {
-    acts.push(`<button data-act="disconnect" data-addr="${d.address}"${dis}>Disconnect</button>`);
+    acts.push(`<button data-act="disconnect" data-addr="${esc(d.address)}"${dis}>Disconnect</button>`);
   } else {
-    acts.push(`<button data-act="connect" data-addr="${d.address}"${dis}>Connect</button>`);
+    acts.push(`<button data-act="connect" data-addr="${esc(d.address)}"${dis}>Connect</button>`);
   }
   if (d.paired && d.sink && !target) {
-    acts.push(`<button data-act="play" data-addr="${d.address}"${dis} title="Make this the Bluetooth output and turn it on">Play here</button>`);
+    acts.push(`<button data-act="play" data-addr="${esc(d.address)}"${dis} title="Make this the Bluetooth output and turn it on">Play here</button>`);
   }
   if (d.paired || d.connected) {
-    acts.push(`<button data-act="forget" data-addr="${d.address}" class="danger"${dis}>${btForgetArmed[d.address] ? 'Really forget?' : 'Forget'}</button>`);
+    acts.push(`<button data-act="forget" data-addr="${esc(d.address)}" class="danger"${dis}>${btForgetArmed[d.address] ? 'Really forget?' : 'Forget'}</button>`);
   }
   const kind = btKind(d);
   return `<div class="card btdev${target ? ' target' : ''}">
     <div class="chan-head"><span class="chan-name" title="${esc(d.name)}">${esc(d.name || d.address)}</span>
       <span class="muted small">${kind}</span></div>
-    <div class="btsub"><span class="mono small muted">${d.address}</span>
+    <div class="btsub"><span class="mono small muted">${esc(d.address)}</span>
       <span class="mono small muted">${d.rssi != null ? d.rssi + ' dBm' : ''}</span></div>
     <div class="btmeta">${pills}</div>
     ${audio.map(a => `<div class="small btaudio">${a}</div>`).join('')}
@@ -2158,12 +2144,12 @@ function btPlayerBlock(d) {
       `<span class="mono muted"> ${btTime(p.position_ms)}${len}</span></div>`);
     if (p.album) out.push(`<div class="small muted">${esc(p.album)}</div>`);
     const b = (cmd, label, title) =>
-      `<button data-act="player:${cmd}" data-addr="${d.address}" title="${p.local ? BT_LOCAL_HINTS[cmd] : title}">${label}</button>`;
+      `<button data-act="player:${cmd}" data-addr="${esc(d.address)}" title="${p.local ? BT_LOCAL_HINTS[cmd] : title}">${label}</button>`;
     out.push(`<div class="btacts">${b('previous', '⏮', 'Previous')}${b('play', '▶', 'Play')}` +
       `${b('pause', '⏸', 'Pause')}${b('stop', '⏹', 'Stop')}${b('next', '⏭', 'Next')}</div>`);
   }
   if (d.volume != null) {
-    out.push(`<label class="btvolrow">Volume <input type="range" class="btvol" data-addr="${d.address}"` +
+    out.push(`<label class="btvolrow">Volume <input type="range" class="btvol" data-addr="${esc(d.address)}"` +
       ` min="0" max="127" step="1" value="${d.volume}"><span class="mono val">${Math.round(d.volume / 1.27)}%</span></label>`);
   }
   return out.join('');
@@ -2173,7 +2159,6 @@ function renderBt(b) {
   if (!b) return;
   const was = btState;
   btState = b;
-  const idle = el => document.activeElement !== el;
   const a = b.adapter, st = b.settings;
 
   const pill = $('btadapterstate');
@@ -2240,7 +2225,7 @@ function renderBt(b) {
     ? ` → ${inputText(inp.input)}${inp.channels > 1
         ? (inp.channels === 2 ? ' + ' : '…') + inputText(inp.input + inp.channels - 1) : ''}` : '';
   $('btinstate').textContent = !inp.enabled ? 'off'
-    : inp.state === 'streaming' ? `streaming from ${inp.name}, ${btKhz(inp.rate)}${nets}`
+    : inp.state === 'streaming' ? `streaming from ${inp.name}, ${rateLabel(inp.rate)}${nets}`
     : inp.state === 'error' ? inp.error
     : inp.name ? `${inp.name} is connected but not playing${nets}`
     : 'waiting for a device to play to this one';
@@ -2253,7 +2238,7 @@ function renderBt(b) {
     b.devices.filter(d => d.paired && d.sink)
       .forEach(d => opts.push([btPcmName(d.address), `${d.name} (${d.address})`]));
     if (outDev && !opts.some(o => o[0] === outDev)) opts.push([outDev, outDev]);
-    sel.innerHTML = opts.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('');
+    sel.innerHTML = opts.map(o => opt(esc(o[0]), esc(o[1]))).join('');
     sel.value = outDev || BT_DEFAULT_DEVICE;
   }
   const o = b.output;
@@ -2308,7 +2293,7 @@ function renderBtRequest(r) {
         el.hidden = true;
         el.dataset.id = '';
         refreshBt();
-      }).catch(err => toast(err.message));
+      }).catch(toastErr);
     };
   });
   const v = $('btreqval');
@@ -2319,14 +2304,13 @@ function renderBtRequest(r) {
 
 function buildMap() {
   const cm = state.channel_map;
-  $('imap').innerHTML = cm.input_map.map((v, i) => `
-    <label>IN ${i + 1} &larr; slot
-      <select id="im${i}">${[...Array(8).keys()].map(s => `<option value="${s}"${s === v ? ' selected' : ''}>${s}</option>`).join('')}</select>
+  // One row per channel: its name, the arrow, and a picker of the eight TDM slots.
+  const rows = (map, name, arrow, id) => map.map((v, i) => `
+    <label>${name} ${i + 1} ${arrow} slot
+      <select id="${id}${i}">${[...Array(8).keys()].map(s => opt(s, s, s === v ? ' selected' : '')).join('')}</select>
     </label>`).join('');
-  $('omap').innerHTML = cm.output_map.map((v, i) => `
-    <label>OUT ${i + 1} &rarr; slot
-      <select id="om${i}">${[...Array(8).keys()].map(s => `<option value="${s}"${s === v ? ' selected' : ''}>${s}</option>`).join('')}</select>
-    </label>`).join('');
+  $('imap').innerHTML = rows(cm.input_map, 'IN', '&larr;', 'im');
+  $('omap').innerHTML = rows(cm.output_map, 'OUT', '&rarr;', 'om');
 
   $('savemap').onclick = () => {
     const input_map = [...Array(NIN_LOCAL).keys()].map(i => parseInt($('im' + i).value, 10));
@@ -2458,7 +2442,10 @@ let frozenReturnLen = null;
 // How many columns to ask the daemon for: the canvas width, clamped to the daemon's 2048-col
 // cap. clientWidth, not width: the backing store is still the canvas's 300 px default until the
 // Scope tab has been drawn once, and a freeze from another browser can land before that.
-const scopeCols = () => Math.min(2048, Math.max(64, $('scopecanvas').clientWidth || 1024));
+// One lane's window of the frozen snapshot: min/max columns, or raw samples once len <= 2*cols.
+const captureWindow = (ch, start, len, cols) =>
+  `/capture/window?ch=${ch}&start=${start}&len=${len}&cols=${cols}`;
+const scopeCols = () => clamp($('scopecanvas').clientWidth || 1024, 64, 2048);
 
 // The frozen snapshot is a fixed span — the configured Analyze buffer (default 10 s, up to the
 // ~85 s maximum), often less — and its window endpoint 400s outright for any request that
@@ -2471,7 +2458,7 @@ function clampFrozenView() {
   const cap = state.capture;
   if (view.len > cap.valid_len) view.len = cap.valid_len;
   const maxStart = cap.valid_start + cap.valid_len - view.len;
-  view.start = Math.max(cap.valid_start, Math.min(maxStart, view.start));
+  view.start = clamp(view.start, cap.valid_start, maxStart);
 }
 
 function invalidateWindows() {
@@ -2531,7 +2518,7 @@ function fetchWindows() {
   const shown = shownInputs();
 
   Promise.all(shown.map(ch =>
-    api(`/capture/window?ch=${ch}&start=${Math.floor(lo)}&len=${len}&cols=${cols}`)
+    api(captureWindow(ch, Math.floor(lo), len, cols))
       .then(w => [ch, w]).catch(() => null)))
     .then(rs => {
       if (seq !== winSeq) return;   // a newer view superseded this fetch mid-flight
@@ -2749,7 +2736,7 @@ function labelablePings(w) {
     // The window runs from this emission up to just before the next (so it holds one ping), capped
     // at the xcorr limit. The snapshot end may cut it short: accept that only down to PING_MIN_WINDOW
     // (or the natural window, if the interval is tighter than that) — below it the reading is noise.
-    const natural = Math.min(Math.max(1024, gap - PING_WIN_GUARD), 1 << 19);
+    const natural = clamp(gap - PING_WIN_GUARD, 1024, 1 << 19);
     const room = snapEnd - p.sample;
     if (room < Math.min(natural, PING_MIN_WINDOW)) continue;   // too near the snapshot end to measure
     out.push({sample: p.sample, x, start: p.sample, len: Math.min(natural, room)});
@@ -2967,7 +2954,6 @@ function fetchSpectrograms() {
   const cap = state.capture;
   const chans = shownInputs().filter(i => laneMode[i] === 'spectro');
   for (const k of Object.keys(sgCache)) if (!chans.includes(Number(k))) delete sgCache[k];
-  updateSgCtl();
   if (!chans.length) { scopeDirty = true; return; }
 
   const lo = Math.max(view.start, cap.valid_start);
@@ -2987,7 +2973,7 @@ function fetchSgContig(ch, lo, span, N, w, seq) {
   const nchunks = Math.ceil(span / RAWCAP), reqs = [];
   for (let i = 0; i < nchunks; i++) {
     const s = lo + i * RAWCAP, l = Math.min(RAWCAP, lo + span - s);
-    reqs.push(api(`/capture/window?ch=${ch}&start=${s}&len=${l}&cols=2048`).then(r => [s, r]).catch(() => null));
+    reqs.push(api(captureWindow(ch, s, l, 2048)).then(r => [s, r]).catch(() => null));
   }
   Promise.all(reqs).then(rs => {
     if (seq !== sgSeq) return;
@@ -3002,7 +2988,7 @@ function fetchSgContig(ch, lo, span, N, w, seq) {
       ok = true;
     }
     if (!ok) { sgCache[ch] = {empty: true}; scopeDirty = true; return; }
-    const ncols = Math.max(1, Math.min(w, span - N + 1));
+    const ncols = clamp(span - N + 1, 1, w);
     const hop = ncols > 1 ? (span - N) / (ncols - 1) : 0;
     const db = new Float32Array(ncols * SG_NBINS);
     for (let c = 0; c < ncols; c++) sgColumn(buf, Math.round(c * hop), db, c * SG_NBINS);
@@ -3018,7 +3004,7 @@ function fetchSgSparse(ch, lo, span, N, seq) {
   const ncols = SG_BUDGET, reqs = [];
   for (let c = 0; c < ncols; c++) {
     const s = lo + Math.round(c * (span - N) / (ncols - 1));
-    reqs.push(api(`/capture/window?ch=${ch}&start=${s}&len=${N}&cols=2048`).then(r => [c, r]).catch(() => null));
+    reqs.push(api(captureWindow(ch, s, N, 2048)).then(r => [c, r]).catch(() => null));
   }
   Promise.all(reqs).then(rs => {
     if (seq !== sgSeq) return;
@@ -3073,12 +3059,7 @@ function syncLaneToggle(i) {
     : 'Press Analyze first — the spectrogram reads the frozen buffer';
 }
 
-function syncLaneToggles() { inputEnabled.forEach((_, i) => syncLaneToggle(i)); updateSgCtl(); }
-
-// The Spectrogram miniframe sits beside Wave and stays visible at all times — FFT / floor / colour
-// are settings that take hold the moment a lane is switched to a spectrogram, so there is nothing
-// to hide. (It used to appear only while frozen with a spectrogram lane active.)
-function updateSgCtl() {}
+function syncLaneToggles() { inputEnabled.forEach((_, i) => syncLaneToggle(i)); }
 
 function onEnvelope(buf) {
   const v = new DataView(buf);
@@ -3184,7 +3165,7 @@ function drawScope() {
     g.strokeStyle = wave;
     let drew = false;
     const half = lh / 2 - 6;
-    const yOf = s => mid - Math.max(-1, Math.min(1, s * vzoom)) * half;
+    const yOf = s => mid - clamp(s * vzoom, -1, 1) * half;
 
     if (srvFrozen() && laneMode[ch] === 'spectro') {
       const sc = sgCache[ch];
@@ -3276,7 +3257,7 @@ function drawScope() {
     g.strokeStyle = 'rgba(139,147,163,0.22)';
 
     // Vertical time gridlines, anchored at the left edge (0) so the labels are small offsets.
-    const divs = Math.max(4, Math.min(12, Math.round(w / 90)));
+    const divs = clamp(Math.round(w / 90), 4, 12);
     const stepSec = niceStep((view.len / rate) / divs);
     const stepN = stepSec * rate;
     for (let k = 0, s = x0; s <= x1; k++, s = x0 + k * stepN) {
@@ -3460,7 +3441,7 @@ function updateZoomLabel() {
 }
 
 function setVZoom(v) {
-  vzoom = Math.max(VZOOM_MIN, Math.min(VZOOM_MAX, v));
+  vzoom = clamp(v, VZOOM_MIN, VZOOM_MAX);
   updateVZoomLabel();
   scopeDirty = true;
 }
@@ -3501,7 +3482,7 @@ function initScope() {
   // the min/max-columns hint, and the frozen-window refetch. The wheel pins the sample under
   // the pointer; the buttons pin the live edge or the centre.
   const applyZoom = (len, startOf) => {
-    len = Math.max(32, Math.min(MAX_SPAN_S * rate, len));
+    len = clamp(len, 32, MAX_SPAN_S * rate);
     view.start = startOf(len);
     view.len = len;
     if (!srvFrozen()) {
@@ -3708,7 +3689,7 @@ function initScope() {
       lo = Math.max(cap.valid_start, Math.round(view.start));
       hi = Math.min(cap.valid_start + cap.valid_len, Math.round(view.start + view.len));
     }
-    const len = Math.max(1024, Math.min(1 << 19, hi - lo));
+    const len = clamp(hi - lo, 1024, 1 << 19);
     const a = parseInt($('xa').value, 10);
     const b = parseInt($('xb').value, 10);
     scopeMsg('');
@@ -3772,11 +3753,11 @@ function initScope() {
     const ch = row >= 0 && row < shown.length ? shown[row] : null;
     const sc = ch != null ? sgCache[ch] : null;
     if (!srvFrozen() || ch == null || laneMode[ch] !== 'spectro' || !sc || !sc.db) { el.textContent = '— Hz · — dBFS'; return; }
-    const frac = Math.max(0, Math.min(1, 1 - ((e.clientY - r.top) - row * lh) / lh));
+    const frac = clamp(1 - ((e.clientY - r.top) - row * lh) / lh, 0, 1);
     const freq = SG_LOW_HZ * Math.pow((rate / 2) / SG_LOW_HZ, frac);
     const s = view.start + (e.clientX - r.left) / r.width * view.len;
-    const col = Math.max(0, Math.min(sc.ncols - 1, Math.round((s - sc.start) / sc.len * (sc.ncols - 1))));
-    const bin = Math.max(0, Math.min(SG_NBINS - 1, Math.round(frac * (SG_NBINS - 1))));
+    const col = clamp(Math.round((s - sc.start) / sc.len * (sc.ncols - 1)), 0, sc.ncols - 1);
+    const bin = clamp(Math.round(frac * (SG_NBINS - 1)), 0, SG_NBINS - 1);
     const db = sc.db[col * SG_NBINS + bin];
     const fs = freq >= 1000 ? (freq / 1000).toFixed(2) + ' kHz' : Math.round(freq) + ' Hz';
     el.textContent = `${fs} · ${db.toFixed(1)} dBFS`;
@@ -3803,7 +3784,7 @@ function renderHost(s) {
   cores.forEach((v, i) => {
     const fill = $('corefill' + i);
     if (!fill) return;
-    fill.style.width = Math.max(0, Math.min(100, v)).toFixed(1) + '%';
+    fill.style.width = clamp(v, 0, 100).toFixed(1) + '%';
     fill.classList.toggle('hot', v >= 85);
     $('coreval' + i).textContent = v.toFixed(0) + '%';
   });
@@ -3841,8 +3822,8 @@ function buildSystem() {
   const e = state.engine, s = state.system;
   const syncWatch = state.limits.sync_watch !== false;
   const rows = [
-    ['Engine card', e.backend === 'timer' ? 'none — a timer paces the engine' : e.device],
-    ['Rate / format', `${e.rate} Hz, ${e.format}`],
+    ['Engine card', e.backend === 'timer' ? 'none — a timer paces the engine' : esc(e.device)],
+    ['Rate / format', `${e.rate} Hz, ${esc(e.format)}`],
     ['Period / buffer', `${e.period} frames x ${e.periods}`],
     ['Capture channels', e.capture_channels],
     ['Xruns', e.xruns],
@@ -3856,8 +3837,8 @@ function buildSystem() {
       : 'n/a'],
     ['Temperature', s.temp_c < 0 ? 'n/a' : s.temp_c.toFixed(1) + ' °C'],
     ['Uptime', (s.uptime_s / 3600).toFixed(2) + ' h'],
-    ['Hostname', s.hostname],
-    ['Addresses', s.ips.join('<br>')],
+    ['Hostname', esc(s.hostname)],
+    ['Addresses', s.ips.map(esc).join('<br>')],
     ['Saved config', s.has_saved_config ? 'yes (data partition)' : 'no (image defaults)'],
     ['Loopback offset', s.loopback_offset_samples + ' samples'],
   ];
@@ -3865,17 +3846,17 @@ function buildSystem() {
     const h = sinkState[sink.k];
     if (!h) return;
     rows.push([sink.title, !h.enabled ? 'off'
-      : `${esc(h.device)}, ${h.device_rate || h.sample_rate} Hz` + (h.format ? ` ${h.format}` : '') +
+      : `${esc(h.device)}, ${h.device_rate || h.sample_rate} Hz` + (h.format ? ` ${esc(h.format)}` : '') +
         (h.playing ? `, latency ${h.latency_ms.toFixed(1)} ms`
           : h.error ? ` — ${esc(h.error)}` : ', starting')]);
   });
   (state.sources || []).forEach(h => {
     rows.push([`${esc(h.label)} (input)`, h.capturing
-      ? `${esc(h.device)}, ${h.device_rate} Hz ${h.format}, clock trim ${Math.round(h.trim_ppm)} ppm` +
+      ? `${esc(h.device)}, ${h.device_rate} Hz ${esc(h.format)}, clock trim ${Math.round(h.trim_ppm)} ppm` +
         (h.xruns || h.late ? `, xruns ${h.xruns}, late ${h.late}` : '')
       : h.present === false ? 'unplugged' : h.error ? esc(h.error) : 'starting']);
   });
-  if (e.last_error) rows.push(['Last error', e.last_error]);
+  if (e.last_error) rows.push(['Last error', esc(e.last_error)]);
   $('systable').innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
   buildDevices();
 
@@ -4091,7 +4072,6 @@ function syncOutputCards(s2) {
   if (!Array.isArray(s2.outputs)) return;
   if (s2.generators) state.generators = s2.generators;   // a ping source's value names the variant
   state.outputs = s2.outputs;
-  const idle = x => x && document.activeElement !== x;
   s2.outputs.forEach(o => {
     const src = $('src' + o.ch), gain = $('gain' + o.ch), mute = $('mute' + o.ch);
     if (idle(src)) setAttr(src, 'value', sourceValue(o.source));
@@ -4111,14 +4091,14 @@ function syncInputLevels(inputs) {
   if (!Array.isArray(inputs)) return;
   inputs.forEach(i => {
     const g = $('igain' + i.ch);
-    if (g && document.activeElement !== g && parseFloat(g.value) !== i.gain_db) {
+    if (idle(g) && parseFloat(g.value) !== i.gain_db) {
       g.value = i.gain_db;
       setInputGainLabel(i.ch, i.gain_db);
     }
     const m = $('imute' + i.ch);
-    if (m && document.activeElement !== m && m.checked !== !!i.mute) m.checked = !!i.mute;
+    if (idle(m) && m.checked !== !!i.mute) m.checked = !!i.mute;
     const dn = $('idn' + i.ch);
-    if (dn && i.denoise && document.activeElement !== dn && dn.value !== i.denoise) dn.value = i.denoise;
+    if (idle(dn) && i.denoise && dn.value !== i.denoise) dn.value = i.denoise;
     if (dn && i.denoise && dn.dataset.cur !== i.denoise) dn.dataset.cur = i.denoise;
     if (i.denoise) applyDenoiseDim(i.ch, i.denoise);
     applyInputBypass(i);  // after the two above, or restoring the label would undo what it says
@@ -4274,5 +4254,5 @@ api('/state').then(s => {
   requestAnimationFrame(spectraTick);
 }).catch(e => {
   document.body.insertAdjacentHTML('afterbegin',
-    `<div class="banner">Cannot reach the daemon: ${e.message}</div>`);
+    `<div class="banner">Cannot reach the daemon: ${esc(e.message)}</div>`);
 });

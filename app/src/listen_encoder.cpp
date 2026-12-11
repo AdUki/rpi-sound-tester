@@ -156,16 +156,17 @@ OpusOggMultiEncoder::OpusOggMultiEncoder(unsigned rate, int bitrate_kbps, uint32
   const unsigned factor = rate / kOpusRate;
   in_frames_ = kOpusFrameFrames * factor;
 
+  const unsigned nch = st::channels().total();
   std::array<unsigned char, kMaxInputs> mapping{};
-  for (unsigned c = 0; c < st::channels().total(); ++c) mapping[c] = static_cast<unsigned char>(c);
+  for (unsigned c = 0; c < nch; ++c) mapping[c] = static_cast<unsigned char>(c);
 
   int err = 0;
-  d_->enc = opus_multistream_encoder_create(kOpusRate, st::channels().total(), st::channels().total(), 0, mapping.data(),
+  d_->enc = opus_multistream_encoder_create(kOpusRate, nch, nch, 0, mapping.data(),
                                             OPUS_APPLICATION_AUDIO, &err);
   if (err != OPUS_OK || !d_->enc) return;
 
   const int kbps = clamp_kbps(bitrate_kbps);
-  opus_multistream_encoder_ctl(d_->enc, OPUS_SET_BITRATE(kbps * 1000 * static_cast<int>(st::channels().total())));
+  opus_multistream_encoder_ctl(d_->enc, OPUS_SET_BITRATE(kbps * 1000 * static_cast<int>(nch)));
   opus_multistream_encoder_ctl(d_->enc, OPUS_SET_VBR(0));
   opus_multistream_encoder_ctl(d_->enc, OPUS_SET_DTX(0));
   opus_multistream_encoder_ctl(d_->enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
@@ -175,11 +176,11 @@ OpusOggMultiEncoder::OpusOggMultiEncoder(unsigned rate, int bitrate_kbps, uint32
   opus_multistream_encoder_ctl(d_->enc, OPUS_GET_LOOKAHEAD(&lookahead));
   d_->preskip = lookahead;
 
-  for (unsigned c = 0; c < st::channels().total(); ++c) d_->decs.push_back(std::make_unique<Decimator>(factor));
+  for (unsigned c = 0; c < nch; ++c) d_->decs.push_back(std::make_unique<Decimator>(factor));
   d_->chan.resize(in_frames_);
-  d_->downs.assign(st::channels().total(), {});
-  d_->down.resize(static_cast<size_t>(kOpusFrameFrames) * st::channels().total());
-  d_->pkt.resize(static_cast<size_t>(st::channels().total()) * kMaxPacketPerChannel);
+  d_->downs.assign(nch, {});
+  d_->down.resize(static_cast<size_t>(kOpusFrameFrames) * nch);
+  d_->pkt.resize(static_cast<size_t>(nch) * kMaxPacketPerChannel);
 
   if (ogg_stream_init(&d_->os, static_cast<int>(serial)) != 0) return;
   d_->os_init = true;
@@ -190,43 +191,36 @@ OpusOggMultiEncoder::~OpusOggMultiEncoder() = default;
 
 std::string OpusOggMultiEncoder::headers() {
   std::string out;
-
-  const std::string head = make_opus_head(st::channels().total(), d_->preskip, kOpusRate);
-  ogg_packet op{};
-  op.packet = reinterpret_cast<unsigned char*>(const_cast<char*>(head.data()));
-  op.bytes = static_cast<long>(head.size());
-  op.b_o_s = 1;
-  op.granulepos = 0;
-  op.packetno = 0;
-  ogg_stream_packetin(&d_->os, &op);
-  flush_pages(&d_->os, &out);  // OpusHead must be alone on the first page
-
-  const std::string tags = make_opus_tags("soundtesterd");
-  ogg_packet opt{};
-  opt.packet = reinterpret_cast<unsigned char*>(const_cast<char*>(tags.data()));
-  opt.bytes = static_cast<long>(tags.size());
-  opt.granulepos = 0;
-  opt.packetno = 1;
-  ogg_stream_packetin(&d_->os, &opt);
-  flush_pages(&d_->os, &out);
-
+  // Each header packet flushed onto its own page: OpusHead must be alone on the first.
+  const auto put = [&](const std::string& bytes, int64_t packetno) {
+    ogg_packet op{};
+    op.packet = reinterpret_cast<unsigned char*>(const_cast<char*>(bytes.data()));
+    op.bytes = static_cast<long>(bytes.size());
+    op.b_o_s = packetno == 0;
+    op.granulepos = 0;
+    op.packetno = packetno;
+    ogg_stream_packetin(&d_->os, &op);
+    flush_pages(&d_->os, &out);
+  };
+  put(make_opus_head(st::channels().total(), d_->preskip, kOpusRate), 0);
+  put(make_opus_tags("soundtesterd"), 1);
   return out;
 }
 
 bool OpusOggMultiEncoder::encode(const float* interleaved, int bitrate_kbps, std::string* out) {
   const int kbps = clamp_kbps(bitrate_kbps);
+  const unsigned nch = st::channels().total();
   if (kbps != d_->cur_kbps) {
-    opus_multistream_encoder_ctl(d_->enc,
-                                 OPUS_SET_BITRATE(kbps * 1000 * static_cast<int>(st::channels().total())));
+    opus_multistream_encoder_ctl(d_->enc, OPUS_SET_BITRATE(kbps * 1000 * static_cast<int>(nch)));
     d_->cur_kbps = kbps;
   }
 
-  for (unsigned c = 0; c < st::channels().total(); ++c) {
-    for (unsigned i = 0; i < in_frames_; ++i) d_->chan[i] = interleaved[i * st::channels().total() + c];
+  for (unsigned c = 0; c < nch; ++c) {
+    for (unsigned i = 0; i < in_frames_; ++i) d_->chan[i] = interleaved[i * nch + c];
     d_->decs[c]->process(d_->chan.data(), in_frames_, &d_->downs[c]);
   }
   for (unsigned i = 0; i < kOpusFrameFrames; ++i) {
-    for (unsigned c = 0; c < st::channels().total(); ++c) d_->down[i * st::channels().total() + c] = d_->downs[c][i];
+    for (unsigned c = 0; c < nch; ++c) d_->down[i * nch + c] = d_->downs[c][i];
   }
 
   const opus_int32 n = opus_multistream_encode_float(

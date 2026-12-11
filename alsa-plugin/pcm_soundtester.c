@@ -167,8 +167,8 @@ static void apply_status(st_pcm_t *st, const uint8_t *p) {
     st->lead_frames = (int32_t)st_get_u32(p + ST_STATUS_O_LEAD);
 }
 
-/* Runs on the audio path, so it must not block. -1 means the far end has gone. */
-/* 0, -1 when the link is gone, or 1 when the device closed it for being idle. */
+/* Runs on the audio path, so it must not block. 0 while the link is up, -1 once it has gone, or 1
+ * when the device closed it for being idle. */
 static int pump_rx(st_pcm_t *st) {
   for (;;) {
     if (st->rx_len == sizeof(st->rx)) st->rx_len = 0; /* desynchronised; resynchronise cheaply */
@@ -449,6 +449,14 @@ static void *link_thread(void *arg) {
   return NULL;
 }
 
+/* What one connection knew, forgotten: the next one starts from nothing. */
+static void link_clear(st_pcm_t *st) {
+  st->declared = 0;
+  st->lead_frames = 0;
+  st->rx_len = 0;
+  st->tx_frames = 0;
+}
+
 /* The link is gone; the stream is not. A network fault must never reach the application as an
  * xrun. */
 static void link_drop(st_pcm_t *st) {
@@ -457,10 +465,7 @@ static void link_drop(st_pcm_t *st) {
     close(st->sk_fd);
     st->sk_fd = -1;
   }
-  st->declared = 0;
-  st->lead_frames = 0;
-  st->rx_len = 0;
-  st->tx_frames = 0;
+  link_clear(st);
   atomic_store(&st->want_link, 1);
   link_wake(st);
 }
@@ -471,10 +476,7 @@ static void link_park(st_pcm_t *st) {
   SNDERR("soundtester: %s closed the idle link — reconnecting when audio plays", st->host);
   close(st->sk_fd);
   st->sk_fd = -1;
-  st->declared = 0;
-  st->lead_frames = 0;
-  st->rx_len = 0;
-  st->tx_frames = 0;
+  link_clear(st);
   st->parked = 1;
 }
 
@@ -546,10 +548,7 @@ static void link_service(st_pcm_t *st) {
     st->rate = st->handoff_rate;
     st->max_lead = st->handoff_max_lead ? st->handoff_max_lead : ASSUMED_MAX_LEAD;
     st->sent_pcm = 0;
-    st->lead_frames = 0;
-    st->rx_len = 0;
-    st->tx_frames = 0;
-    st->declared = 0;
+    link_clear(st);
   }
   if (st->sk_fd >= 0 && !st->declared && st->pcm_rate && declare(st) < 0) link_drop(st);
 }
@@ -935,10 +934,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
     SNDERR("%s: channels must be 1..%u", T, ST_MAX_STREAM_CHANNELS);
     return -EINVAL;
   }
-  if (sname && strlen(sname) > ST_NET_MAX_STREAM_NAME) {
-    SNDERR("%s: name must be at most %u characters", T, ST_NET_MAX_STREAM_NAME);
-    return -EINVAL;
-  }
+  if ((err = st_cfg_check_name(sname, T)) < 0) return err;
   if (enc && strcmp(enc, "pcm")) {
     if (strcmp(enc, "vorbis")) {
       SNDERR("%s: encoding must be pcm or vorbis, not %s", T, enc);
@@ -988,11 +984,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
   st->host = strdup(host);
   st->stream = sname ? strdup(sname) : NULL;
   if (!st->host || (sname && !st->stream)) {
-    if (st->lock_fd >= 0) close(st->lock_fd);
-    free(st->host);
-    free(st->stream);
-    free(st);
-    return -ENOMEM;
+    err = -ENOMEM;
+    goto err_out;
   }
 
   st->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);

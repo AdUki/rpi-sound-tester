@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <thread>
@@ -70,6 +71,13 @@ inline void add_level_step_db(InputControl& in, float db) {
   float cur = in.level_step_db.load(std::memory_order_relaxed);
   while (!in.level_step_db.compare_exchange_weak(cur, cur + db, std::memory_order_relaxed)) {
   }
+}
+
+// Takes the steps recorded so far, as the power ratio the noise estimate scales by (1 for none).
+// The denoiser's thread only; one relaxed load per block when nothing moved.
+inline float take_level_step_ratio(InputControl& in) {
+  if (in.level_step_db.load(std::memory_order_relaxed) == 0.0f) return 1.0f;
+  return std::pow(10.0f, in.level_step_db.exchange(0.0f, std::memory_order_relaxed) / 10.0f);
 }
 
 // The xcorr weighting an input's Denoise asks for (0 = none).
@@ -312,84 +320,50 @@ struct Control {
   }
 };
 
-inline const char* to_string(SourceType t) {
-  switch (t) {
-    case SourceType::Input: return "input";
-    case SourceType::Gen: return "gen";
-    default: return "silence";
-  }
+// Each enum's wire names, indexed by its value. A value past the table names as the table's
+// fallback (`?` for a generator, the first name otherwise); parsing accepts only the names.
+template <class E, size_t N>
+inline const char* enum_name(const char* const (&names)[N], E e, const char* fallback) {
+  const auto i = static_cast<size_t>(e);
+  return i < N ? names[i] : fallback;
 }
 
-inline const char* gen_name(GenId g) {
-  switch (g) {
-    case GenId::Sine: return "sine";
-    case GenId::Noise: return "noise";
-    case GenId::Ping: return "ping";
-    case GenId::Music: return "music";
-    default: return "?";
+template <class E, size_t N>
+inline bool parse_enum(const char* const (&names)[N], const std::string& s, E* out) {
+  for (size_t i = 0; i < N; ++i) {
+    if (s == names[i]) {
+      *out = static_cast<E>(i);
+      return true;
+    }
   }
-}
-
-inline bool parse_gen(const std::string& s, GenId* out) {
-  if (s == "sine") { *out = GenId::Sine; return true; }
-  if (s == "noise") { *out = GenId::Noise; return true; }
-  if (s == "ping") { *out = GenId::Ping; return true; }
-  if (s == "music") { *out = GenId::Music; return true; }
   return false;
 }
 
-inline const char* ping_name(PingVariant v) {
-  switch (v) {
-    case PingVariant::Bing: return "bing";
-    case PingVariant::Bong: return "bong";
-    case PingVariant::Buk: return "buk";
-    default: return "tick";
-  }
-}
+inline constexpr const char* kSourceTypeNames[] = {"silence", "input", "gen"};
+inline constexpr const char* kGenNames[] = {"sine", "noise", "ping", "music"};
+inline constexpr const char* kPingNames[] = {"tick", "bing", "bong", "buk"};
+inline constexpr const char* kDenoiseNames[] = {"off", "soft", "medium", "hard"};
+inline constexpr const char* kNoiseNames[] = {"white", "pink"};
+inline constexpr const char* kCodecNames[] = {"pcm", "opus"};
 
+inline const char* to_string(SourceType t) { return enum_name(kSourceTypeNames, t, "silence"); }
+inline const char* gen_name(GenId g) { return enum_name(kGenNames, g, "?"); }
+inline bool parse_gen(const std::string& s, GenId* out) { return parse_enum(kGenNames, s, out); }
+inline const char* ping_name(PingVariant v) { return enum_name(kPingNames, v, "tick"); }
 inline bool parse_ping(const std::string& s, PingVariant* out) {
-  if (s == "tick") { *out = PingVariant::Tick; return true; }
-  if (s == "bing") { *out = PingVariant::Bing; return true; }
-  if (s == "bong") { *out = PingVariant::Bong; return true; }
-  if (s == "buk") { *out = PingVariant::Buk; return true; }
-  return false;
+  return parse_enum(kPingNames, s, out);
 }
-
-inline const char* denoise_name(Denoise d) {
-  switch (d) {
-    case Denoise::Soft: return "soft";
-    case Denoise::Medium: return "medium";
-    case Denoise::Hard: return "hard";
-    default: return "off";
-  }
-}
-
+inline const char* denoise_name(Denoise d) { return enum_name(kDenoiseNames, d, "off"); }
 inline bool parse_denoise(const std::string& s, Denoise* out) {
-  if (s == "off") { *out = Denoise::Off; return true; }
-  if (s == "soft") { *out = Denoise::Soft; return true; }
-  if (s == "medium") { *out = Denoise::Medium; return true; }
-  if (s == "hard") { *out = Denoise::Hard; return true; }
-  return false;
+  return parse_enum(kDenoiseNames, s, out);
 }
-
-inline const char* noise_name(NoiseMode m) {
-  return m == NoiseMode::Pink ? "pink" : "white";
-}
-
+inline const char* noise_name(NoiseMode m) { return enum_name(kNoiseNames, m, "white"); }
 inline bool parse_noise(const std::string& s, NoiseMode* out) {
-  if (s == "white") { *out = NoiseMode::White; return true; }
-  if (s == "pink") { *out = NoiseMode::Pink; return true; }
-  return false;
+  return parse_enum(kNoiseNames, s, out);
 }
-
-inline const char* codec_name(ListenCodec c) {
-  return c == ListenCodec::Opus ? "opus" : "pcm";
-}
-
+inline const char* codec_name(ListenCodec c) { return enum_name(kCodecNames, c, "pcm"); }
 inline bool parse_codec(const std::string& s, ListenCodec* out) {
-  if (s == "pcm") { *out = ListenCodec::Pcm; return true; }
-  if (s == "opus") { *out = ListenCodec::Opus; return true; }
-  return false;
+  return parse_enum(kCodecNames, s, out);
 }
 
 // The audio loop writes each physical slot exactly once, via the channel maps. A map that is

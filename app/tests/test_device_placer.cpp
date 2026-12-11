@@ -18,13 +18,6 @@ using namespace st;
 
 namespace {
 
-size_t timeline_frames(unsigned rate) {
-  const size_t want = static_cast<size_t>(1.0 * rate * kNetTimelineMs / 1000.0);
-  size_t p = 1;
-  while (p < want) p <<= 1;
-  return p;
-}
-
 double rms(const float* x, size_t n) {
   double s = 0.0;
   for (size_t i = 0; i < n; ++i) s += double(x[i]) * x[i];
@@ -45,10 +38,10 @@ Run run(unsigned rate, double lead_s, double queue_s) {
   const unsigned first = channels().device_base();
   const size_t N = plan->n;
   Control ctl;
-  DevicePlacer pl(2, first, timeline_frames(rate), plan);
+  DevicePlacer pl(2, first, net_timeline_frames(rate), plan);
   const uint64_t d = 1ull * kDeviceInputDelayMs * rate / 1000 + N;
   const uint64_t guard = 2ull * kTestPeriod;
-  const uint64_t max_lead = static_cast<uint64_t>(1.0 * rate * kNetTimelineMs / 2000.0);
+  const uint64_t max_lead = net_timeline_max_lead(rate);
   const size_t m = rate / 100;
   const uint64_t queue = static_cast<uint64_t>(queue_s * rate), lead = static_cast<uint64_t>(lead_s * rate);
   const size_t len = 10ull * rate;

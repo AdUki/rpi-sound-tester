@@ -32,10 +32,7 @@ bool DevicePlacer::write(const float* in, size_t m, uint64_t at, Control& ctl, b
       if (col < kMaxInputs) {
         InputControl& ic = ctl.inputs[col];
         packed = ic.denoise.load(std::memory_order_relaxed);
-        if (ic.level_step_db.load(std::memory_order_relaxed) != 0.0f) {
-          const float db = ic.level_step_db.exchange(0.0f, std::memory_order_relaxed);
-          dn_[c].rescale(std::pow(10.0f, db / 10.0f));
-        }
+        if (const float r = take_level_step_ratio(ic); r != 1.0f) dn_[c].rescale(r);
       }
       Denoiser::Span sp[3];
       const unsigned k = dn_[c].place(chan_.data(), mm, at + o, packed, out_.data(), sp);

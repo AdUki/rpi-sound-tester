@@ -13,7 +13,6 @@ namespace {
 constexpr const char* kKindNames[kWatchKinds] = {"zero_run", "gap",        "onset",      "offset",
                                                  "click",    "level_step", "phase_slip", "resid"};
 
-constexpr double kPi = kTwoPi / 2;
 
 // To (-pi, pi].
 double wrap(double a) {

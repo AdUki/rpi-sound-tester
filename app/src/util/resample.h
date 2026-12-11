@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "util/dsp.h"
+
 namespace st {
 
 // Anti-aliasing decimator for the Opus listen path: brings the 96 kHz capture ring down to
@@ -49,7 +51,6 @@ class Decimator {
   static constexpr int kTaps = 127;
 
   void build_coeffs() {
-    constexpr double kPi = 3.14159265358979323846;
     const int mid = (kTaps - 1) / 2;
     const double fc = 0.225;  // cutoff as a fraction of the 96 kHz input rate (~21.6 kHz)
     double sum = 0.0;

@@ -2,6 +2,7 @@
 
 #include <time.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace st {
@@ -11,6 +12,18 @@ inline uint64_t mono_ns() {
   timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// A plain relative sleep on the host's clock, for threads off the audio path.
+inline void sleep_ms(unsigned ms) {
+  const timespec ts{static_cast<time_t>(ms / 1000), static_cast<long>((ms % 1000) * 1000000L)};
+  nanosleep(&ts, nullptr);
+}
+
+// Sleeps up to `total_ms` in `step_ms` naps, returning early once `on` clears: a reopen wait that
+// a stop() does not have to sit out.
+inline void sleep_while(const std::atomic<bool>& on, unsigned total_ms, unsigned step_ms = 100) {
+  for (unsigned t = 0; t < total_ms && on.load(); t += step_ms) sleep_ms(step_ms);
 }
 
 // The time as a thread that paces itself sees it. The audio engine is handed one, so that a test

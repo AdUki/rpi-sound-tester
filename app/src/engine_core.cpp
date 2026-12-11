@@ -90,12 +90,8 @@ void EngineCore::size_buffers(unsigned period, unsigned output_latency) {
   // Sized for the maximum delay plus a block of slack, rounded up to a power of two so the
   // circular index is a mask rather than a modulo in a per-sample loop.
   {
-    const size_t want =
-        static_cast<size_t>(kNetDelayMaxMs / 1000.0 * rate_) + period + 16;
-    size_t p = 1;
-    while (p < want) p <<= 1;
-    cap_delay_len_ = p;
-    cap_delay_mask_ = p - 1;
+    cap_delay_len_ = next_pow2(static_cast<size_t>(kNetDelayMaxMs / 1000.0 * rate_) + period + 16);
+    cap_delay_mask_ = cap_delay_len_ - 1;
     cap_delay_pos_ = 0;
     cap_delay_frames_ = 0;
     cap_delay_.assign(cap_delay_len_ * std::max(channels().local, 1u), 0.0f);
@@ -113,11 +109,8 @@ void EngineCore::size_buffers(unsigned period, unsigned output_latency) {
   {
     // Ahead up to gen_ahead_max_, behind up to output_latency_ (a sink faster than the card), and
     // the block being rendered.
-    const size_t want = static_cast<size_t>(gen_ahead_max_) + output_latency + 2 * period;
-    size_t p = 1;
-    while (p < want) p <<= 1;
-    gen_hist_len_ = p;
-    gen_hist_.assign(4 * p, 0.0f);
+    gen_hist_len_ = next_pow2(static_cast<size_t>(gen_ahead_max_) + output_latency + 2 * period);
+    gen_hist_.assign(4 * gen_hist_len_, 0.0f);
   }
   gen_view_.assign(4 * static_cast<size_t>(period), 0.0f);
   hum_max_ = static_cast<unsigned>(std::lround(rate_ / 50.0));
@@ -435,8 +428,7 @@ void EngineCore::note_adc_level(unsigned c, float g, uint64_t n) {
     dn_gain_[c] = g;
   }
   InputControl& in = ctl_.inputs[c];
-  if (in.level_step_db.load(std::memory_order_relaxed) != 0.0f)
-    r *= std::pow(10.0f, in.level_step_db.exchange(0.0f, std::memory_order_relaxed) / 10.0f);
+  r *= take_level_step_ratio(in);
   if (r == 1.0f) return;
   DnStep* const q = dn_steps_.data() + static_cast<size_t>(c) * kDnSteps;
   unsigned& count = dn_step_count_[c];

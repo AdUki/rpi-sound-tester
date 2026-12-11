@@ -11,8 +11,6 @@ using namespace st;
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
-
 std::vector<float> sine(double freq, double rate, size_t n, double amp = 0.5) {
   std::vector<float> v(n);
   for (size_t i = 0; i < n; ++i)
