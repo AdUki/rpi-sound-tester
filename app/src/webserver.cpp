@@ -269,6 +269,67 @@ json sink_brief_json(const Devices::Sink& k, const SinkStatus& h) {
           {"error", h.error}};
 }
 
+// A device's own volume (HwGain, alsa_mixer.h), or null for a device with no ALSA card of its own
+// (Bluetooth, a plugin). `control` is null while none is in use, and `why` says why.
+json hw_gain_json(bool has, const HwGainInfo& g) {
+  if (!has) return nullptr;
+  json j{{"controls", g.controls}};
+  if (!g.available) {
+    j["control"] = nullptr;
+    j["why"] = g.why;
+    return j;
+  }
+  auto r2 = [](float v) { return std::round(static_cast<double>(v) * 100.0) / 100.0; };
+  j["control"] = g.control;
+  j["unit"] = g.unit;
+  j["value"] = r2(g.value);
+  j["min"] = r2(g.min);
+  j["max"] = r2(g.max);
+  j["muted"] = g.muted;
+  return j;
+}
+
+// The device-volume part of a PUT body: "hw_control" picks the control (null or "" for none),
+// "hw_gain" sets its level in the unit GET reports. False, with why, for a bad one.
+bool hw_gain_request(const json& j, HwGainRequest* r, std::string* err) {
+  if (j.contains("hw_control")) {
+    const json& c = j["hw_control"];
+    if (!c.is_null() && !c.is_string()) {
+      *err = "hw_control must be one of hw_gain.controls, or null for none";
+      return false;
+    }
+    r->has_control = true;
+    r->control = c.is_string() ? c.get<std::string>() : std::string();
+  }
+  if (j.contains("hw_gain")) {
+    const json& v = j["hw_gain"];
+    if (!v.is_number() || !std::isfinite(v.get<double>())) {
+      *err = "hw_gain must be a number, in the unit GET reports (dB or %)";
+      return false;
+    }
+    r->has_value = true;
+    r->value = v.get<float>();
+  }
+  return true;
+}
+
+// Answers a device-volume request Devices refused. False when there is nothing to answer.
+bool send_hw_error(httplib::Response& res, Devices::HwSet s, const std::string& id,
+                   const std::string& missing, const std::string& err) {
+  switch (s) {
+    case Devices::HwSet::Ok: return false;
+    case Devices::HwSet::NoDevice: send_error(res, 404, missing); break;
+    case Devices::HwSet::NoControl: send_error(res, 400, err); break;
+    case Devices::HwSet::Unavailable:
+      send_error(res, 409, "no device volume on " + id + ": " + err);
+      break;
+    case Devices::HwSet::Failed:
+      send_error(res, 409, "device volume on " + id + " failed: " + err);
+      break;
+  }
+  return true;
+}
+
 // A sink's status plus the routing of its layout's channels, each with its position and the PCM
 // slot it is sent in. The other channels keep their routing and get it back when a layout that
 // has them is chosen again, but they are not listed: nothing plays them.
@@ -280,6 +341,9 @@ json sink_json(Devices& devices, const Devices::Sink& k) {
   const Devices::SyncDelay sd = devices.sink_sync_delay(k.device.id);
   j["sync_delay_ms"] = sd.ms;
   j["builtin_delay_ms"] = sd.builtin;
+  bool has_hw = false;
+  const HwGainInfo hw = devices.sink_hw_gain(k.slot, &has_hw);
+  j["hw_gain"] = hw_gain_json(has_hw, hw);
   j["outputs"] = json::array();
   for (unsigned c = 0; c < lay.speakers; ++c) {
     json o = output_json(sc.outputs[c], c, devices.channel_name(k.slot, c));
@@ -402,7 +466,8 @@ json source_json(const Devices::Source& s) {
           {"late", h.late},
           {"error", h.error},
           {"sync_delay_ms", s.sync.ms},
-          {"builtin_delay_ms", s.sync.builtin}};
+          {"builtin_delay_ms", s.sync.builtin},
+          {"hw_gain", hw_gain_json(s.has_hw, s.hw_gain)}};
 }
 
 // A sync delay as a PUT body gives it: a number of ms within kSyncDelayMaxMs either way.
@@ -994,6 +1059,7 @@ void WebServer::install_routes() {
           {"net_delay_max_ms", kNetDelayMaxMs},
           {"net", true},
           {"net_forget", true},
+          {"hw_gain", true},
           {"bluetooth", d_.bt.status().running},
           {"pinned_mb", (d_.ring.pinned_bytes() + d_.capture.pinned_bytes() +
                          d_.devices.pinned_bytes()) /
@@ -1143,14 +1209,30 @@ void WebServer::install_routes() {
     send_json(res, sink_json(d_.devices, k));
   });
 
-  // Body: {"enabled": bool, "sample_rate": 48000, "layout": "5.1"}. A new rate or layout restarts
-  // the sink's thread; the engine is not touched either way.
+  // Body: {"enabled": bool, "sample_rate": 48000, "layout": "5.1", "hw_control": "Speaker",
+  // "hw_gain": -10}. A new rate or layout restarts the sink's thread; the engine is not touched
+  // either way.
   svr.Put("/api/sinks/:id", [this, find_sink, no_sink](const httplib::Request& req,
                                                        httplib::Response& res) {
     Devices::Sink k;
     if (!find_sink(req, &k)) return send_error(res, 404, no_sink);
-    std::lock_guard<std::mutex> put_lk(sink_put_m_);
-    json_route([this, k](const json& j, const httplib::Request&, httplib::Response& res) {
+    json_route([this, k, no_sink](const json& j, const httplib::Request&, httplib::Response& res) {
+      HwGainRequest hw;
+      std::string hw_err;
+      if (!hw_gain_request(j, &hw, &hw_err)) return send_error(res, 400, hw_err);
+      const size_t hw_keys = (hw.has_control ? 1 : 0) + (hw.has_value ? 1 : 0);
+      auto set_hw = [&]() {
+        std::string err;
+        const Devices::HwSet r = d_.devices.set_sink_hw_gain(k.device.id, hw, &err);
+        return !send_hw_error(res, r, k.device.id, no_sink, err);
+      };
+      // The device's own volume alone is not queued behind the other sink changes: a USB control
+      // can take a moment, and it has a lock of its own.
+      if (hw_keys && j.size() == hw_keys) {
+        if (set_hw()) send_json(res, sink_json(d_.devices, k));
+        return;
+      }
+      std::lock_guard<std::mutex> put_lk(sink_put_m_);
       SinkOutput& out = d_.devices.output(k.slot);
       SinkControl& sc = out.control();
       const SinkDevice& dev = k.device;
@@ -1176,6 +1258,8 @@ void WebServer::install_routes() {
       std::string sync_err;
       if (j.contains("sync_delay_ms") && !sync_delay_from(j, &sync_ms, &sync_err))
         return send_error(res, 400, sync_err);
+      // The one step that can still fail goes first, so a refused volume changes nothing else.
+      if (hw_keys && !set_hw()) return;
       if (j.contains("sync_delay_ms")) d_.devices.set_sink_sync_delay(dev.id, sync_ms);
 
       // Stored before any restart, so one reopen picks up everything in this request.
@@ -1241,16 +1325,27 @@ void WebServer::install_routes() {
     send_json(res, a);
   });
 
-  // Body: {"sync_delay_ms": 12.5} — the capture device's calibration (see Devices::SyncDelay).
+  // Body: {"sync_delay_ms": 12.5} — the capture device's calibration (see Devices::SyncDelay) —
+  // and/or {"hw_control": "Mic", "hw_gain": 12}, its own capture volume. Everything is checked
+  // before anything is applied.
   svr.Put("/api/sources/:id", json_route([this](const json& j, const httplib::Request& req,
                                                 httplib::Response& res) {
     const std::string id = req.path_params.at("id");
-    if (!j.contains("sync_delay_ms")) return send_error(res, 400, "body needs sync_delay_ms");
-    float ms = 0.0f;
+    const std::string missing = "no capture device " + id + " (GET /api/sources)";
+    HwGainRequest hw;
     std::string err;
-    if (!sync_delay_from(j, &ms, &err)) return send_error(res, 400, err);
-    if (!d_.devices.set_input_sync_delay(id, ms))
-      return send_error(res, 404, "no capture device " + id + " (GET /api/sources)");
+    if (!hw_gain_request(j, &hw, &err)) return send_error(res, 400, err);
+    const bool has_hw = hw.has_control || hw.has_value;
+    const bool has_sync = j.contains("sync_delay_ms");
+    if (!has_sync && !has_hw)
+      return send_error(res, 400, "body needs sync_delay_ms, hw_control or hw_gain");
+    float ms = 0.0f;
+    if (has_sync && !sync_delay_from(j, &ms, &err)) return send_error(res, 400, err);
+    if (has_hw) {
+      const Devices::HwSet r = d_.devices.set_input_hw_gain(id, hw, &err);
+      if (send_hw_error(res, r, id, missing, err)) return;
+    }
+    if (has_sync && !d_.devices.set_input_sync_delay(id, ms)) return send_error(res, 404, missing);
     for (const Devices::Source& s : d_.devices.sources())
       if (s.id == id) return send_json(res, source_json(s));
     send_json(res, json{{"id", id}, {"sync_delay_ms", ms}});
@@ -3074,6 +3169,7 @@ void WebServer::install_routes() {
     Config cfg = Config::from_control(d_.ctl, base);
     cfg.sinks = d_.devices.sink_configs();
     cfg.input_sync_ms = d_.devices.input_sync_configs();
+    cfg.input_hw_gain = d_.devices.input_hw_gain_configs();
     std::string err;
     if (!d_.store.save(cfg, &err)) return send_error(res, 500, err);
     {

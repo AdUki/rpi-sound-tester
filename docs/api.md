@@ -65,7 +65,7 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
 | listening | `listen_codecs`, `listen_default_codec`, `listen_bitrate_kbps`, `listen_bitrate_min_kbps`, `listen_bitrate_max_kbps`, `opus_rate` |
 | network | `net_port`, `net_delay_ms`, `net_delay_min_ms`, `net_delay_max_ms` |
 | denoise | `denoise_latency_ms` (the spectral stage's, compensated: 42.7 at 48/96 kHz), `adc_denoise_max` (analog inputs denoised at once), `denoise_max` (all inputs) |
-| flags | `channel_map`, `sync_watch` (both false without an engine card), `bluetooth` (running), `restart` (`POST /api/system/restart` allowed); always true: `capture_config`, `input_mute`, `input_denoise`, `telemetry_mask`, `net`, `net_forget` |
+| flags | `channel_map`, `sync_watch` (both false without an engine card), `bluetooth` (running), `restart` (`POST /api/system/restart` allowed); always true: `capture_config`, `input_mute`, `input_denoise`, `telemetry_mask`, `net`, `net_forget`, `hw_gain` |
 
 **Names** are set only in `config.json`. A network input without one takes its sender's (`thinkpad`,
 `thinkpad (1/2)` for half a stereo stream), with ` (gone)` once disconnected: select NET inputs by
@@ -171,6 +171,8 @@ is set with `PUT /api/bluetooth/output`.
  "device_channels": 2, "format": "S16_LE", "period_frames": 1024, "buffer_frames": 8192,
  "latency_ms": 112.0, "target_ms": 112.0, "ring_ms": 27.4, "alsa_ms": 84.6, "trim_ppm": -1.2,
  "xruns": 0, "underruns": 0, "overruns": 0, "resyncs": 0, "error": "",
+ "hw_gain": {"controls": ["HDMI"], "control": "HDMI", "value": -10.0, "min": -102.38, "max": 0.0,
+             "unit": "dB", "muted": false},
  "outputs": [{"ch": 0, "position": "L", "slot": 0, "source": {"type": "gen", "index": "music"},
               "gain_db": 0, "mute": false, "name": ""}]}
 ```
@@ -180,10 +182,17 @@ is set with `PUT /api/bluetooth/output`.
 - `resyncs` — re-anchors (each a latency step). `error` — why it will not open. `outputs` — the
   layout's channels with their PCM `slot`. `format` — first of S32_LE, S24_LE, S24_3LE, S16_LE the
   PCM takes. `period_frames`, `buffer_frames` — in device frames.
+- `hw_gain` — the device's own playback volume (an ALSA control on its card), see *Device
+  volume* below; `null` for a device with no card of its own (`bluetooth`, a plugin). The
+  channels' `gain_db` is the tester's level before it.
 
 ### `PUT /api/sinks/{id}`
-`{"enabled": true, "sample_rate": 48000, "layout": "5.1", "sync_delay_ms": 4.5}` → the sink as `GET`
-gives it. Sinks start off; a save keeps them on. A rate or layout change restarts that sink only.
+`{"enabled": true, "sample_rate": 48000, "layout": "5.1", "sync_delay_ms": 4.5, "hw_control":
+"Speaker", "hw_gain": -10.0}` → the sink as `GET` gives it. Sinks start off; a save keeps them on. A
+rate or layout change restarts that sink only.
+- `hw_control`, `hw_gain` — the device's own volume: see *Device volume* below. A body with only
+  these is not queued behind other sink changes; in a mixed body a refused one (400/409) applies
+  nothing else.
 - `sync_delay_ms` — −1000…1000: latency the device adds beyond what it reports (positive = it plays
   later), on top of `builtin_delay_ms`; the sink is fed that much earlier. Calibrate with a ping
   looped through it: a loopback reads 0 from its marker once it is right. Kept by a save.
@@ -216,16 +225,57 @@ accounts for it, but a device input routed to an output is heard that much later
 [{"id": "Device,0", "label": "USB Advanced Audio Device", "first": 8, "channels": 2,
   "present": true, "open": true, "capturing": true, "device": "hw:CARD=Device,DEV=0",
   "device_rate": 48000, "format": "S16_LE", "trim_ppm": 13.0,
-  "xruns": 0, "resyncs": 0, "late": 0, "error": "", "sync_delay_ms": 0.0, "builtin_delay_ms": 0.0}]
+  "xruns": 0, "resyncs": 0, "late": 0, "error": "", "sync_delay_ms": 0.0, "builtin_delay_ms": 0.0,
+  "hw_gain": {"controls": ["Mic"], "control": "Mic", "value": 12.0, "min": 0.0, "max": 30.0,
+              "unit": "dB", "muted": false}}]
 ```
 `first` — first input index. `late` — blocks that arrived after the ring read past them (lost).
 `sync_delay_ms` (the operator's) + `builtin_delay_ms` (board.json's): latency the device's capture
-adds beyond what it reports; its audio is placed that much earlier.
+adds beyond what it reports; its audio is placed that much earlier. `hw_gain` — the device's own
+capture gain, ahead of its ADC (see *Device volume*); the `gain_db` of its inputs is the tester's
+digital gain after it.
 
 ### `PUT /api/sources/{id}`
-`{"sync_delay_ms": 3.0}` (−1000…1000) → the source as `GET /api/sources` lists it; 404 for no such
-capture device. Calibrate with a ping played into it: its arrival then reads as the Octo's would.
-Kept by a save.
+`{"sync_delay_ms": 3.0, "hw_control": "Mic", "hw_gain": 12.0}`, any of them → the source as
+`GET /api/sources` lists it. `sync_delay_ms` (−1000…1000): calibrate with a ping played into it, its
+arrival then reads as the Octo's would. Kept by a save. Everything is checked before anything is
+applied: 400 for an empty body or a bad value (an unknown `hw_control` too), 404 for no such capture
+device, 409 when the volume cannot be set (then `sync_delay_ms` is not applied either).
+
+### Device volume (`hw_gain`)
+A sink's or source's own ALSA volume: a simple control on its card, which every driver names its own
+way, so it is picked from the card's controls. Never the engine card's (its codec is held at 0 dB),
+nor Bluetooth's or a plugin's (`hw_gain: null`).
+```json
+{"controls": ["Mic"], "control": "Mic", "value": 12.0, "min": 0.0, "max": 30.0, "unit": "dB",
+ "muted": false}
+{"controls": ["Capture", "Capture,1", "Front Mic Boost"], "control": null,
+ "why": "card PCH has 2 capture devices: which control is whose is unknown; pick one"}
+```
+- `controls` — every control with a volume in this direction (capture for a source, playback for a
+  sink), `name` or `name,index`; empty while the card's controls will not open (`why` says so).
+- `control` — the one in use, `null` for none, with `why`. Until one is picked, the daemon chooses:
+  on a card with one PCM in that direction, by name (capture `Mic`, `Capture`, `Headset`, `Line`;
+  playback `Master`, `Speaker`, `Headphone`, `HDMI`, `Headset`, `PCM`, `Line Out`, never one whose
+  name is an input's, like a USB mic's `Mic` sidetone), else the only candidate, else on USB the
+  first.
+  A card with more PCMs (a PC's HDA) gets none until one is picked. On the Pi: C-Media `Device,0`
+  capture `Mic` (0…+30 dB) and playback `Speaker` (−45…0 dB); `Headphones,0` `Headphone` and `b1,0`
+  `HDMI` (−102.38…0 dB).
+- `value`, `min`, `max` in `unit`: dB, or `%` of the raw range where the driver has no dB scale.
+  `min` is the quietest audible step (the mute step is never set); a playback `max` stops at 0 dB
+  (bcm2835's +4 dB is digital and clips). `value` can lie outside when set elsewhere (alsamixer).
+  `muted` — at the mute step or switched off.
+- PUT `hw_control` (a name from `controls`, or `null`/`""` for none) picks it; a pick alone writes
+  nothing. `hw_gain` (in `unit`) sets every channel of the control in use to the nearest step and
+  switches it on; the reply reads it back. 409 with no control in use.
+- On the appliance the pick and level are set again whenever the device is found (boot, replug);
+  under `--sim` or a desktop board they are only read, until a PUT, after which a replug restores
+  that level. A saved level is applied only to the control and unit it was read from. A save keeps
+  each device's pick and level (`sinks[id].hw_gain`, `input_hw_gain[id]`), by direction.
+- Changes made elsewhere (alsamixer) show in a `GET` within 2 s; the console takes them on its 5 s
+  `/api/state` poll, which stops while the feed is paused. A playback control that plays the
+  device's input back (sidetone) is never touched, and is logged when on.
 
 ### `GET /api/devices`
 Every ALSA PCM (`aplay -l`, `arecord -l`) and what the daemon does with it:
@@ -978,7 +1028,8 @@ spectrum. Global, last writer wins, all on after restart.
 ### `POST /api/config/save`
 Writes `/data/config.json` (remounting `/data` rw briefly): input gains/mutes, routing (sinks by
 device id), generators, channel map, names, `loopback_offset_samples`, listen codec/bitrate, network
-input (enabled, port, delay, forget time), Bluetooth (radio, name, pairable, timeout, input switch, output
+input (enabled, port, delay, forget time), device volumes (`hw_gain`: control, unit and level, by
+device id and direction), Bluetooth (radio, name, pairable, timeout, input switch, output
 device) — not pairings. → `{"ok": true, "path": "/data/config.json"}`; 500 if `/data` is not mounted
 (`data_persistent: false`).
 
