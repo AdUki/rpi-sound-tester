@@ -351,6 +351,9 @@ input[type="number"], input[type="text"], select {
   font: inherit;
 }
 input[type="range"] { vertical-align: middle; width: 140px; }
+/* "Digital gain" is a longer label than "Gain": the slider gives way, so the value stays beside it. */
+.gainrow { display: flex; align-items: center; gap: 0.3em; white-space: nowrap; }
+.gainrow input[type="range"] { flex: 0 1 140px; min-width: 60px; }
 
 button {
   background: var(--panel);

@@ -927,7 +927,7 @@ function buildInputs() {
         <span id="tone${i.ch}" class="mono">      — Hz</span>
         <span id="thd${i.ch}" class="mono rt">THD+N      —%</span>
       </div>
-      ${hasGain ? `${hasHw && srcOf(i.ch) ? `<label title="${esc(DIGITAL_GAIN_HELP)}">Digital gain`
+      ${hasGain ? `${hasHw && srcOf(i.ch) ? `<label class="gainrow" title="${esc(DIGITAL_GAIN_HELP)}">Digital gain`
         : '<label>Gain'} <input type="range" id="igain${i.ch}"
              min="${i.gain_min_db !== undefined ? i.gain_min_db : gainMinDb}"
              max="${i.gain_max_db !== undefined ? i.gain_max_db : gainMaxDb}" step="0.5">
