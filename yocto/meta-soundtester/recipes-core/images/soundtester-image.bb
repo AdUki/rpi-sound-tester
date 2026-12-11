@@ -12,11 +12,17 @@ IMAGE_INSTALL = " \
     soundtesterd \
     soundtester-base \
     alsa-lib \
+    alsa-utils-aplay \
+    alsa-utils-alsamixer \
+    alsa-utils-amixer \
     avahi-daemon \
     ${SOUNDTESTER_WIFI_FIRMWARE} \
     ${SOUNDTESTER_BT_FIRMWARE} \
     ${CORE_IMAGE_EXTRA_INSTALL} \
 "
+
+# aplay/arecord (one binary), alsamixer and amixer: to see the cards and set a USB mic's or
+# speaker's own volume by hand over ssh. alsamixer pulls ncurses and its terminfo.
 
 # kernel-modules is not optional here. The Octo's driver
 # (snd-soc-audioinjector-octo-soundcard, plus the cs42xx8 codec and bcm2835-i2s) is built as
