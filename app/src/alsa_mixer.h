@@ -144,6 +144,7 @@ class HwGain {
   int read_locked();
   int write_locked(float value);
   void close_locked(const std::string& why);
+  void log_retry_locked();
   // Lists the card's controls again. False when the selected one is no longer among them.
   bool refresh_elements_locked();
   void publish_locked();

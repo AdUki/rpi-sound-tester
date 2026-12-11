@@ -402,6 +402,65 @@ void test_nearest_step() {
   CHECK(out->level() == (HwGainLevel{"Speaker", "dB", -11.0f}));
 }
 
+// A refused request changes nothing: not the pick, not the level, not the card.
+void test_refused_request_changes_nothing() {
+  Rig r;
+  FakeCard c = cmedia();
+  FakeElem dead{"Dead", 0, false, {}, {}};
+  dead.cap = vol(5, 5, 0, 0, 5);  // one step: no range to set
+  c.elems.push_back(dead);
+  r.w.cards["Device"] = c;
+  r.cap("Device", "Mic").raw = 2560;  // 10 dB
+  auto in = r.make("Device", MixerDir::Capture, false);
+  in->service(true);
+  CHECK_EQ(in->info().control, std::string("Mic"));
+  const auto level = in->level();
+  std::string err;
+
+  // "none" and a level in one body: the level has no control to go to.
+  HwGainRequest none_and_level = control("");
+  none_and_level.has_value = true;
+  none_and_level.value = 20.0f;
+  CHECK(in->apply(none_and_level, &err) == HwGain::Set::Unavailable);
+  CHECK_EQ(in->info().control, std::string("Mic"));
+  CHECK(in->level() == level);
+
+  // A control with no usable range: the one in use stays in use.
+  CHECK(in->apply(control("Dead"), &err) == HwGain::Set::Unavailable);
+  CHECK(err.find("no usable range") != std::string::npos);
+  CHECK_EQ(in->info().control, std::string("Mic"));
+  CHECK(in->info().available);
+  CHECK(in->level() == level);
+  HwGainRequest dead_and_level = control("Dead");
+  dead_and_level.has_value = true;
+  dead_and_level.value = 20.0f;
+  CHECK(in->apply(dead_and_level, &err) == HwGain::Set::Unavailable);
+  CHECK_EQ(in->info().control, std::string("Mic"));
+  CHECK_EQ(r.w.writes, 0);
+  CHECK_EQ(r.cap("Device", "Mic").raw, 2560L);
+}
+
+// On a workstation, a replug puts back a level a PUT set, but not on a control picked after it.
+void test_replug_restores_only_what_was_set() {
+  Rig r;
+  r.w.cards["PCH"] = pch();
+  auto in = r.make("PCH", MixerDir::Capture, false);
+  in->service(true);
+  std::string err;
+  HwGainRequest set = control("Capture");
+  set.has_value = true;
+  set.value = 6.0f;
+  CHECK(in->apply(set, &err) == HwGain::Set::Ok);
+  CHECK(in->apply(control("Capture,1"), &err) == HwGain::Set::Ok);
+  r.cap("PCH", "Capture", 1).sw = false;  // muted elsewhere
+  const int writes = r.w.writes;
+  in->service(false);
+  in->service(true);
+  CHECK_EQ(in->info().control, std::string("Capture,1"));
+  CHECK_EQ(r.w.writes, writes);
+  CHECK(in->info().muted);
+}
+
 // A control without a dB scale is set in percent.
 void test_percent_control() {
   Rig r;
@@ -434,5 +493,7 @@ int main() {
   test_saved_level_must_match();
   test_nearest_step();
   test_percent_control();
+  test_refused_request_changes_nothing();
+  test_replug_restores_only_what_was_set();
   return report("test_mixer");
 }

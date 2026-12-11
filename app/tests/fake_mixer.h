@@ -31,6 +31,7 @@ struct FakeDir {
 
   long mdb(long r) const {
     if (mute_bottom && r == lo) return kFakeMute;
+    if (hi == lo) return cdb_lo;
     return cdb_lo + std::lround(static_cast<double>(r - lo) * (cdb_hi - cdb_lo) / (hi - lo));
   }
 };

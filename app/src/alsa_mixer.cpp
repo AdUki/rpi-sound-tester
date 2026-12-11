@@ -473,6 +473,13 @@ bool HwGain::select_locked(int i) {
   return true;
 }
 
+// An open that keeps failing the same way is tried again every scan, but said once.
+void HwGain::log_retry_locked() {
+  if (why_ == logged_why_) return;
+  LOG_INFO("{}: device gain closed: {}", who_, why_);
+  logged_why_ = why_;
+}
+
 HwGain::Open HwGain::open_locked() {
   MixerCard c;
   int err = be_->card(card_, dir_, &c);
@@ -542,7 +549,7 @@ HwGain::Open HwGain::open_locked() {
       } else if (writes_ || user_set_) {
         if ((err = write_locked(want->value)) < 0) {
           close_locked("setting '" + name + "' failed: " + err_text(err));
-          LOG_INFO("{}: device gain closed: {}", who_, why_);
+          log_retry_locked();
           return Open::Retry;
         }
         restored = true;
@@ -551,7 +558,7 @@ HwGain::Open HwGain::open_locked() {
   }
   if ((err = read_locked()) < 0) {
     close_locked("reading it failed: " + err_text(err));
-    LOG_INFO("{}: device gain closed: {}", who_, why_);
+    log_retry_locked();
     return Open::Retry;
   }
   if (sel_ >= 0) {
@@ -670,22 +677,33 @@ HwGain::Set HwGain::apply(const HwGainRequest& r, std::string* err) {
     *err = why_;
     return Set::Unavailable;
   }
-  if (r.has_control) {
-    int i = -1;
-    if (!r.control.empty()) {
-      refresh_elements_locked();
-      i = find_locked(r.control);
-      if (i < 0) {
-        *err = "no " + std::string(dir_name(dir_)) + " control '" + r.control + "' on card " +
-               card_ + " (GET lists them under hw_gain.controls)";
-        return Set::NoControl;
-      }
+  // What is refused changes nothing: the pick and the level stay as they were.
+  int i = -1;
+  if (r.has_control && !r.control.empty()) {
+    refresh_elements_locked();
+    i = find_locked(r.control);
+    if (i < 0) {
+      *err = "no " + std::string(dir_name(dir_)) + " control '" + r.control + "' on card " +
+             card_ + " (GET lists them under hw_gain.controls)";
+      return Set::NoControl;
     }
+  }
+  if (r.has_value && (r.has_control ? i < 0 : sel_ < 0)) {
+    *err = r.has_control || why_.empty() ? std::string("no control picked") : why_;
+    return Set::Unavailable;
+  }
+  if (r.has_control) {
+    const int was = sel_;
+    const std::string why_was = why_;
     if (!select_locked(i)) {
       *err = why_;
+      if (select_locked(was)) why_ = why_was;  // back to the control in use before
       if (const int e = read_locked(); e < 0) close_locked("reading it failed: " + err_text(e));
       return Set::Unavailable;
     }
+    // A level set on the control in use before is not this one's: a replug on a workstation puts
+    // back only what a PUT set on the control picked now.
+    if (i != was) user_set_ = false;
     if (i < 0) {
       why_ = "no control picked";
       std::lock_guard<std::mutex> lk2(info_m_);
@@ -695,12 +713,7 @@ HwGain::Set HwGain::apply(const HwGainRequest& r, std::string* err) {
     }
     LOG_INFO("{}: control {}", who_, i < 0 ? std::string("none") : "'" + r.control + "'");
   }
-  if (r.has_value) {
-    if (sel_ < 0) {
-      *err = why_.empty() ? std::string("no control picked") : why_;
-      publish_locked();
-      return Set::Unavailable;
-    }
+  if (r.has_value && sel_ >= 0) {
     if (const int e = write_locked(r.value); e < 0) {
       *err = "setting '" + mixer_control_name(elems_[static_cast<size_t>(sel_)]) +
              "' failed: " + err_text(e);
