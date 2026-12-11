@@ -840,6 +840,48 @@ void test_a_free_channel_can_be_forgotten() {
   CHECK_EQ(net.claim_channels(net.count(), "10.0.0.9", 1), 0);
 }
 
+// A channel whose sender went net.forget_after_min ago is forgotten as though by hand; one whose
+// sender came back, one never used, and every one while the setting is 0, are left alone.
+void test_a_long_free_channel_is_forgotten() {
+  Control ctl;
+  ManualClock clock;
+  NetAudioServer net(ctl, kRate, kTestPeriod, clock);
+  const uint64_t min_ns = 60ull * 1000000000ull;
+  ctl.net.forget_after_min.store(30);
+
+  CHECK_EQ(net.claim_channels(net.count(), "10.0.0.1", 1), 0);
+  CHECK_EQ(net.claim_channels(net.count(), "10.0.0.2", 1), 1);
+  net.release_channels(0, 1);
+  clock.advance(10 * min_ns);
+  net.release_channels(1, 1);
+  CHECK(net.status()[0].last_device == "10.0.0.1");
+
+  clock.advance(20 * min_ns - 1);
+  CHECK_EQ(net.forget_released(), 0u);
+  clock.advance(1);
+  CHECK_EQ(net.forget_released(), 1u);  // NET 1 only: NET 2 has 10 minutes to go
+  CHECK(net.status()[0].last_device.empty());
+  CHECK(net.status()[0].state.empty());
+  CHECK(net.status()[1].last_device == "10.0.0.2");
+
+  // Back before its time: nothing to forget while it is on, and the clock starts again after.
+  CHECK_EQ(net.claim_channels(net.count(), "10.0.0.2", 1), 1);
+  clock.advance(15 * min_ns);
+  CHECK_EQ(net.forget_released(), 0u);
+  net.release_channels(1, 1);
+  clock.advance(29 * min_ns);
+  CHECK_EQ(net.forget_released(), 0u);
+
+  // 0 keeps it for good.
+  ctl.net.forget_after_min.store(0);
+  clock.advance(24 * 60 * min_ns);
+  CHECK_EQ(net.forget_released(), 0u);
+  CHECK(net.status()[1].last_device == "10.0.0.2");
+  ctl.net.forget_after_min.store(30);
+  CHECK_EQ(net.forget_released(), 1u);
+  CHECK_EQ(net.forget_released(), 0u);
+}
+
 // A packet has to land two blocks ahead of where the audio thread is reading, or it is dropped as
 // late: the reader could otherwise reach its frames while they are still being written. The blocks
 // are the period the server was built with, so the guard follows it; main() builds it with the
@@ -1045,6 +1087,7 @@ int main() {
   test_a_channel_reports_its_connection_and_last_audio();
   test_a_channel_is_only_in_use_once_it_has_been();
   test_a_free_channel_can_be_forgotten();
+  test_a_long_free_channel_is_forgotten();
   test_a_mixer_follows_its_sender_onto_the_whole_run();
   test_a_pinned_mixer_stays_on_its_channel();
   test_a_packet_must_clear_the_guard();
