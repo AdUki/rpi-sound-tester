@@ -377,8 +377,9 @@ unsigned Denoiser::place(const float* in, size_t frames, uint64_t at, uint8_t pa
   return k;
 }
 
-void Denoiser::restart_at(uint64_t at) {
-  if (running_) {
+void Denoiser::restart_at(uint64_t at, bool flush) {
+  if (!flush) flush_pending_ = false;
+  if (running_ && flush) {
     history(flush_.data());
     Span s{};
     if (clip(static_cast<int64_t>(next_) - static_cast<int64_t>(n_), flush_.data(), n_, &s)) {

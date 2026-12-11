@@ -521,6 +521,31 @@ void placed_spans_cover_every_position_once(unsigned rate) {
   CHECK(!below_floor);
 }
 
+// After a gap (the device reopened, the engine stopped) a running denoiser's last inputs belong
+// long before what the reader has reached: restart_at() without a flush drops them, a pending one
+// from an earlier re-anchor too, and nothing lands below the new floor.
+void a_fresh_stream_writes_no_flush(unsigned rate) {
+  auto plan = std::make_shared<const DenoisePlan>(rate);
+  const size_t m = 1000;
+  const std::vector<float> in = noise(m, 0.03f, 23);
+  std::vector<float> scratch(m);
+  Denoiser dn(plan);
+  dn.restart_at(1u << 20);
+  uint64_t at = 1u << 20;
+  Denoiser::Span sp[3];
+  for (int i = 0; i < 20; ++i, at += m) dn.place(in.data(), m, at, pk(Denoise::Hard), scratch.data(), sp);
+  CHECK(!dn.idle());
+  dn.restart_at(at + 7 * rate);   // a re-anchor: its flush is pending...
+  const uint64_t fresh = at + 9 * rate;
+  dn.restart_at(fresh, false);    // ...and a gap after it drops it
+  bool above = true;
+  for (int i = 0; i < 3; ++i) {
+    const unsigned k = dn.place(in.data(), m, fresh + i * m, pk(Denoise::Hard), scratch.data(), sp);
+    for (unsigned j = 0; j < k; ++j) above &= sp[j].at >= fresh;
+  }
+  CHECK(above);
+}
+
 void shared_plan_is_reentrant(unsigned rate) {
   auto plan = std::make_shared<const DenoisePlan>(rate);
   const std::vector<float> in = noise(4 * rate, 0.02f, 20);
@@ -598,6 +623,7 @@ int main() {
     every_entry_path_denoises_quickly(rate);
     rescale_follows_a_gain_step(rate);
     placed_spans_cover_every_position_once(rate);
+    a_fresh_stream_writes_no_flush(rate);
     shared_plan_is_reentrant(rate);
     never_allocates(rate);
     music_loss(rate);

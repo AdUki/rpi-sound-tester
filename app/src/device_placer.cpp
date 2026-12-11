@@ -16,8 +16,8 @@ DevicePlacer::DevicePlacer(unsigned channels, unsigned first_column, size_t time
   }
 }
 
-void DevicePlacer::restart_at(uint64_t at) {
-  for (Denoiser& d : dn_) d.restart_at(at);
+void DevicePlacer::restart_at(uint64_t at, bool continuous) {
+  for (Denoiser& d : dn_) d.restart_at(at, continuous);
 }
 
 bool DevicePlacer::write(const float* in, size_t m, uint64_t at, Control& ctl, bool axis_held,

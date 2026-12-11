@@ -25,8 +25,10 @@ class DevicePlacer {
   NetTimeline& timeline(unsigned c) { return *timelines_[c]; }
   unsigned channels() const { return channels_; }
 
-  // Every (re)anchor: what the next write() carries is for `at`.
-  void restart_at(uint64_t at);
+  // Every (re)anchor: what the next write() carries is for `at`. `continuous`: the same stream as
+  // the last write() (an xrun, a resync), so a running denoiser's last inputs are still written;
+  // false after a gap (a reopen, the engine stopped), when they would only be refused as late.
+  void restart_at(uint64_t at, bool continuous = true);
   // `in`: m interleaved frames for [at, at + m). `axis_held` is false while capture_delay is 0:
   // the denoisers advance, nothing is written. `reader`, `guard` and `max_lead` are the
   // timelines' (NetTimeline::write). True if any write was refused. Never allocates: a long

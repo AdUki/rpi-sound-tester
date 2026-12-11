@@ -192,6 +192,9 @@ void DeviceInput::close_pcm() {
 bool DeviceInput::stream() {
   const uint64_t max_lead = static_cast<uint64_t>(rate_ * kNetTimelineMs / 2000.0);
   bool anchored = false;
+  // Placed without a gap since the stream opened: a re-anchor (an xrun, a resync) still writes
+  // what a running denoiser holds; the first anchor after a reopen or an engine stop does not.
+  bool continuous = false;
   int32_t placed_sync = sync_delay_.load(std::memory_order_relaxed);
   uint64_t out_next = 0;     // where the frame after the last one converted goes, on the axis
   uint64_t last_ns = 0;
@@ -239,6 +242,7 @@ bool DeviceInput::stream() {
     const uint64_t engine_now = ctl_.anchor.estimate(now_ns, rate_);
     if (engine_now == 0) {  // the engine is not running: nothing to place it against
       anchored = false;
+      continuous = false;
       capturing_.store(false);
       continue;
     }
@@ -291,9 +295,13 @@ bool DeviceInput::stream() {
       out_next = static_cast<uint64_t>(std::llround(place));
       anchored = true;
       capturing_.store(true);
-      if (m > out_next) continue;
-      out_next -= m;
-      placer_.restart_at(out_next);
+      // Too near the axis's start to place these: dropped, and the next chunk goes where they
+      // would have ended.
+      const bool fits = m <= out_next;
+      if (fits) out_next -= m;
+      placer_.restart_at(out_next, continuous);
+      continuous = true;
+      if (!fits) continue;
     }
     if (m == 0) continue;
     trim_ppm_.store(static_cast<float>((trim - 1.0) * 1e6));

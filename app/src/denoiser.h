@@ -93,8 +93,9 @@ class Denoiser {
                  Span out[3]);
   // The writer re-anchored: what comes next is for `at`. A running denoiser's last latency()
   // inputs, never placed yet, go out raw first (the next place() returns them), then it starts
-  // over from idle.
-  void restart_at(uint64_t at);
+  // over from idle. Without `flush` (a fresh stream: those inputs are from before a gap, long
+  // read past) they are dropped instead.
+  void restart_at(uint64_t at, bool flush = true);
 
  private:
   void start();
