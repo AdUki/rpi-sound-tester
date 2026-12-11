@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "control.h"
+#include "device_placer.h"
 #include "net_audio.h"
 #include "pcm_format.h"
 #include "util/asrc.h"
@@ -38,20 +39,23 @@ struct DeviceInputStatus {
 // now, less what is still queued in the driver. A converter trimmed the way the network input's is
 // holds that placement against the drift between the two clocks. The frames go into one timeline
 // per channel (net_audio.h), which the audio thread reads a capture delay behind, so a sound heard
-// by the engine card and by this device lands on the same index in both.
+// by the engine card and by this device lands on the same index in both. A channel whose Denoise
+// is on is written latency() earlier, its denoiser's delay (DevicePlacer); the engine holds the
+// axis back by that much more (EngineCore::device_delay_).
 //
 // Like a sink, a device that will not open is never fatal: the thread retries it forever, and one
 // that is unplugged is simply one that will not open until it is back.
 class DeviceInput {
  public:
-  DeviceInput(std::string id, std::string alsa, unsigned channels, Control& ctl,
-              const AudioEngine& engine);
+  // `first_column`: the ring column its channel 0 is on.
+  DeviceInput(std::string id, std::string alsa, unsigned channels, unsigned first_column,
+              Control& ctl, const AudioEngine& engine);
   ~DeviceInput();
   DeviceInput(const DeviceInput&) = delete;
   DeviceInput& operator=(const DeviceInput&) = delete;
 
   // The timeline channel `c` is delivered into, for the audio thread to read.
-  NetTimeline& timeline(unsigned c) { return *timelines_[c]; }
+  NetTimeline& timeline(unsigned c) { return placer_.timeline(c); }
   unsigned channels() const { return channels_; }
 
   void start();
@@ -74,7 +78,7 @@ class DeviceInput {
   Control& ctl_;
   const AudioEngine& engine_;
   Clock& clock_;
-  std::vector<std::unique_ptr<NetTimeline>> timelines_;
+  DevicePlacer placer_;
 
   std::thread thread_;
   std::atomic<bool> running_{false};
@@ -91,7 +95,7 @@ class DeviceInput {
   Asrc asrc_;
   LeadFilter filter_;
   std::vector<uint8_t> raw_;
-  std::vector<float> in_, out_, chan_;
+  std::vector<float> in_, out_;
 
   // Published for status().
   std::atomic<bool> open_{false};

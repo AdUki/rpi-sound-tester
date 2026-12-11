@@ -34,6 +34,12 @@ struct EngineStats {
   uint64_t generation_at = 0;
   uint64_t samples = 0;
   std::string last_error;
+  // How long the audio thread took over a block (EngineCore::process_block, wall time), in us:
+  // the slowest in about the last 10 s, the mean over the last whole 10 s window, and what a block
+  // has before the next one is due (period / rate).
+  uint32_t block_us_max = 0;
+  uint32_t block_us_avg = 0;
+  uint32_t block_budget_us = 0;
 };
 
 // The audio thread: opens a backend, keeps it open, and hands each block it captures to the
@@ -69,6 +75,7 @@ class AudioEngine {
   double rate() const { return static_cast<double>(opt_.rate); }
   unsigned period() const { return period_.load(std::memory_order_relaxed); }
   uint64_t identify_frames() const { return core_.identify_frames(); }
+  std::shared_ptr<const DenoisePlan> denoise_plan() const { return core_.denoise_plan(); }
   // The clock each block's anchor is stamped with. Whatever extrapolates the anchor has to read
   // the time from this one, or its estimate is off by however far apart the two clocks are.
   Clock& clock() const { return clock_; }
@@ -116,6 +123,10 @@ class AudioEngine {
   // Written by the audio thread (channel fallback, period renegotiation), read by stats().
   std::atomic<unsigned> cap_ch_{0};
   std::atomic<unsigned> period_{0};
+  // Block timing (EngineStats::block_us_*): the audio thread's window, and what it publishes.
+  uint64_t blk_sum_ns_ = 0;
+  uint32_t blk_count_ = 0;
+  std::atomic<uint32_t> blk_max_cur_{0}, blk_max_prev_{0}, blk_avg_prev_{0};
 
   EngineCore core_;
 };

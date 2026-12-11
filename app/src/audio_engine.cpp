@@ -2,6 +2,9 @@
 
 #include <pthread.h>
 
+#include <algorithm>
+#include <cstdint>
+
 #include "util/log.h"
 #include "util/rt.h"
 
@@ -64,6 +67,11 @@ EngineStats AudioEngine::stats() const {
   s.generation_at = generation_at_.load();
   s.samples = ring_.counter();
   s.last_error = error();
+  s.block_us_max = std::max(blk_max_cur_.load(std::memory_order_relaxed),
+                            blk_max_prev_.load(std::memory_order_relaxed));
+  s.block_us_avg = blk_avg_prev_.load(std::memory_order_relaxed);
+  s.block_budget_us =
+      s.rate ? static_cast<uint32_t>(1e6 * (s.period ? s.period : opt_.period) / s.rate) : 0;
   return s;
 }
 
@@ -93,7 +101,24 @@ bool AudioEngine::run_block() {
   }
   const size_t frames = static_cast<size_t>(got);
 
+  const uint64_t t0 = mono_ns();
   core_.process_block(n, frames, in, out8);
+  {
+    const uint64_t dt = mono_ns() - t0;
+    const uint32_t us = static_cast<uint32_t>(std::min<uint64_t>(dt / 1000, UINT32_MAX));
+    if (us > blk_max_cur_.load(std::memory_order_relaxed))
+      blk_max_cur_.store(us, std::memory_order_relaxed);
+    blk_sum_ns_ += dt;
+    const unsigned p = std::max<unsigned>(1, period_.load(std::memory_order_relaxed));
+    if (++blk_count_ >= std::max<uint64_t>(1, 10ull * opt_.rate / p)) {
+      blk_avg_prev_.store(static_cast<uint32_t>(blk_sum_ns_ / blk_count_ / 1000),
+                          std::memory_order_relaxed);
+      blk_max_prev_.store(blk_max_cur_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      blk_max_cur_.store(0, std::memory_order_relaxed);
+      blk_sum_ns_ = 0;
+      blk_count_ = 0;
+    }
+  }
 
   const long put = backend_->write_block(n, out8, frames);
   if (put < 0) return recover(static_cast<int>(put));

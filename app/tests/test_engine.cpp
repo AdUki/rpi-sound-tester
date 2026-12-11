@@ -10,11 +10,14 @@
 #include "audio_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +28,7 @@
 #include "check.h"
 #include "constants.h"
 #include "control.h"
+#include "denoiser.h"
 #include "fake_backend.h"
 #include "generators.h"
 #include "sink_layout.h"
@@ -35,6 +39,20 @@
 #include "ring_buffer.h"
 #include "sink_out.h"
 #include "util/dsp.h"
+
+// Counts allocations while armed: the audio thread's block must not allocate.
+static std::atomic<bool> g_armed{false};
+static std::atomic<long> g_allocs{0};
+void* operator new(size_t n) {
+  if (g_armed.load(std::memory_order_relaxed)) g_allocs.fetch_add(1);
+  if (void* p = std::malloc(n ? n : 1)) return p;
+  throw std::bad_alloc();
+}
+void* operator new[](size_t n) { return operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 namespace st {
 
@@ -50,6 +68,7 @@ struct EngineTestAccess {
   static unsigned cap_delay_frames(const AudioEngine& e) { return e.core_.cap_delay_frames_; }
   static size_t cap_delay_len(const AudioEngine& e) { return e.core_.cap_delay_len_; }
   static const Generators& gen(const AudioEngine& e) { return e.core_.gen_; }
+  static const Denoiser& adc_denoiser(const AudioEngine& e, unsigned c) { return e.core_.adc_dn_[c]; }
   // The bus the last block rendered for generator `g`.
   static const float* bus(const AudioEngine& e, GenId g) {
     const EngineCore& c = e.core_;
@@ -290,7 +309,8 @@ void test_input_gain_mute_bypass_and_clamp(unsigned rate) {
 }
 
 // Denoise from Soft up runs an ADC channel through the mains comb in place, upstream of the ring
-// and of every route: once settled (-40 dB takes ~230 mains periods), the hum, its harmonics and a
+// and of every route (the ring also gets the spectral stage, with the axis held back by its
+// latency: the tests after this one): once settled (-40 dB takes ~230 mains periods), the hum, its harmonics and a
 // DC offset are gone and a tone between them is untouched. 60 Hz mains is its own comb; a channel
 // with Denoise off is not touched at all.
 void test_denoise_removes_mains_hum(unsigned rate) {
@@ -343,6 +363,259 @@ void test_denoise_removes_mains_hum(unsigned rate) {
     CHECK(worst < 0.01);
     CHECK(std::fabs(dc) < 1e-4);
   }
+}
+
+// A deterministic noise sample for index t: uniform, `rms` RMS, never exactly zero. `seed` picks
+// an independent sequence.
+float hnoise(uint64_t t, unsigned seed, float rms) {
+  uint64_t x = (t + 1) * 0x9E3779B97F4A7C15ull ^ (uint64_t{seed} + 1) * 0xBF58476D1CE4E5B9ull;
+  x ^= x >> 31;
+  x *= 0x94D049BB133111EBull;
+  x ^= x >> 29;
+  const float u = (static_cast<float>((x >> 40) & 0xFFFFFF) + 0.5f) / 8388608.0f - 1.0f;
+  return rms * 1.7320508f * u;
+}
+
+// The ring's columns `cols` of the block just written, appended to `got[k]`.
+void take_ring(const BlockRig& r, uint64_t n, std::initializer_list<unsigned> cols,
+               std::vector<std::vector<float>>& got) {
+  const unsigned ch = r.ring.channels();
+  std::vector<float> b(kPeriod * ch);
+  CHECK(r.ring.read_interleaved(n, kPeriod, b.data()));
+  size_t k = 0;
+  for (const unsigned c : cols) {
+    if (got.size() <= k) got.emplace_back();
+    for (size_t i = 0; i < kPeriod; ++i) got[k].push_back(b[i * ch + c]);
+    ++k;
+  }
+}
+
+size_t argmax_abs(const std::vector<float>& v, size_t from, size_t to) {
+  size_t best = from;
+  for (size_t i = from; i < std::min(to, v.size()); ++i)
+    if (std::fabs(v[i]) > std::fabs(v[best])) best = i;
+  return best;
+}
+
+double rms_of(const float* x, size_t n) {
+  double s = 0.0;
+  for (size_t i = 0; i < n; ++i) s += double(x[i]) * x[i];
+  return std::sqrt(s / static_cast<double>(std::max<size_t>(n, 1)));
+}
+
+// Denoise's spectral stage runs on the capture axis: with nothing else holding a delay, the first
+// one on holds the axis back by its latency N (one move), every column of the ring is then N late,
+// and a click lands on the same ring index on a denoised column as on a raw one. An output routed
+// from the denoised input still plays it live, through the comb only.
+void test_denoise_lands_on_the_ring_index(unsigned rate) {
+  BlockRig r(rate);
+  const size_t N = denoise_fft_size(rate);
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Hard, 50));
+  r.ctl.outputs[0].source.store(input_src(1));
+  const uint64_t click = 3ull * rate + 101;
+  auto sig = [&](uint64_t t, unsigned c) {
+    if (c > 1) return 0.0f;
+    return hnoise(t, 0, 0.001f) + (t == click ? 0.5f : 0.0f);
+  };
+  std::vector<std::vector<float>> ring;
+  std::vector<float> live0;
+  bool routed_live = true;
+  while (r.ring.counter() < 4ull * rate) {
+    const uint64_t n = r.block(sig);
+    if (n == 0) {
+      CHECK_EQ(r.generation(), 1u);
+      CHECK_EQ(EngineTestAccess::cap_delay_frames(r.engine), N);
+    }
+    take_ring(r, n, {0, 1}, ring);
+    for (size_t i = 0; i < kPeriod; ++i) {
+      live0.push_back(r.in_at(i, 0));
+      routed_live &= r.out_at(i, 0) == r.in_at(i, 1);
+    }
+  }
+  CHECK(routed_live);
+  CHECK_EQ(r.generation(), 1u);
+  bool col0 = true;
+  for (size_t t = 0; t < ring[0].size(); ++t) col0 &= ring[0][t] == (t < N ? 0.0f : live0[t - N]);
+  CHECK(col0);
+  const size_t a0 = argmax_abs(ring[0], click, click + 2 * N);
+  const size_t a1 = argmax_abs(ring[1], click, click + 2 * N);
+  std::printf("  denoise: click at ring %zu raw, %zu denoised (want %zu)\n", a0, a1,
+              static_cast<size_t>(click + N));
+  CHECK_EQ(a0, click + N);
+  CHECK_EQ(a1, click + N);
+}
+
+// On the ring both stages together: the hum, its harmonics and DC gone, and the noise down by the
+// level's depth.
+void test_denoise_removes_noise_and_hum_in_the_ring(unsigned rate) {
+  BlockRig r(rate);
+  const size_t N = denoise_fft_size(rate);
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Soft, 50));
+  r.ctl.inputs[2].denoise.store(pack_denoise(Denoise::Hard, 60));
+  auto hum = [rate](uint64_t t, unsigned c) {
+    const double s = static_cast<double>(t) / rate;
+    const double mains = c == 2 ? 60.0 : 50.0;
+    double v = 0.01;
+    for (int h = 1; h <= 9; h += 2) v += (0.3 / h) * std::sin(kTwoPi * h * mains * s + h);
+    return static_cast<float>(v);
+  };
+  auto sig = [&](uint64_t t, unsigned c) {
+    return c == 1 || c == 2 ? hum(t, c) + hnoise(t, c, 0.01f) : 0.0f;
+  };
+  const uint64_t from = 6ull * rate, to = from + rate;
+  std::vector<std::vector<float>> ring;
+  uint64_t first = 0;
+  while (r.ring.counter() < to) {
+    const uint64_t n = r.block(sig);
+    if (n + kPeriod > from) {
+      if (ring.empty()) first = n;
+      take_ring(r, n, {1, 2}, ring);
+    }
+  }
+  for (auto& v : ring) v = std::vector<float>(v.begin() + (from - first), v.begin() + (to - first));
+  auto amp = [rate](const std::vector<float>& v, double f) {
+    double re = 0.0, im = 0.0;
+    for (size_t i = 0; i < v.size(); ++i) {
+      const double w = kTwoPi * f * static_cast<double>(i) / rate;
+      re += v[i] * std::cos(w);
+      im += v[i] * std::sin(w);
+    }
+    return 2.0 * std::hypot(re, im) / static_cast<double>(v.size());
+  };
+  for (const unsigned c : {1u, 2u}) {
+    const std::vector<float>& v = ring[c - 1];
+    CHECK_EQ(v.size(), static_cast<size_t>(rate));
+    const double mains = c == 2 ? 60.0 : 50.0;
+    double worst = 0.0;
+    for (int h = 1; h <= 9; h += 2) worst = std::max(worst, amp(v, h * mains) / (0.3 / h));
+    const double dc = amp(v, 0.0) / 2.0;
+    std::vector<float> nz(rate);
+    for (size_t i = 0; i < nz.size(); ++i) nz[i] = hnoise(from + i - N, c, 0.01f);
+    const double drop = 20.0 * std::log10(rms_of(v.data(), v.size()) / rms_of(nz.data(), nz.size()));
+    const double depth = c == 2 ? kDenoiseDepthDb[3] : kDenoiseDepthDb[1];
+    std::printf("  denoise in the ring, %.0f Hz: hum at %.1f dB, DC %.2g, noise %.1f dB\n", mains,
+                20.0 * std::log10(worst), dc, drop);
+    CHECK(worst < 0.01);
+    CHECK(std::fabs(dc) < 1e-4);
+    CHECK(drop <= -(depth - 1.5));
+  }
+}
+
+// With the axis already held back (the network's delay), Denoise on and off never moves it, and
+// never allocates on the audio thread.
+void test_denoise_keeps_a_delayed_axis(unsigned rate) {
+  BlockRig r(rate);
+  r.ctl.net.delay_frames.store(rate);
+  const uint64_t click = 1ull * rate + rate * 6 / 10 + 77;
+  auto sig = [&](uint64_t t, unsigned c) {
+    if (c > 1) return 0.0f;
+    return hnoise(t, 0, 0.001f) + (t == click ? 0.5f : 0.0f);
+  };
+  std::vector<std::vector<float>> ring;
+  bool steady = true;
+  long allocs = 0;
+  while (r.ring.counter() < 5ull * rate) {
+    const uint64_t at = r.ring.counter();
+    const Denoise d = at < rate ? Denoise::Off
+                    : at < rate * 5 / 2 ? Denoise::Hard
+                    : at < rate * 7 / 2 ? Denoise::Medium : Denoise::Off;
+    r.ctl.inputs[1].denoise.store(pack_denoise(d, 50));
+    if (at > 0) {
+      g_allocs = 0;
+      g_armed = true;
+    }
+    const uint64_t n = r.block(sig);
+    g_armed = false;
+    allocs += g_allocs.load();
+    take_ring(r, n, {0, 1}, ring);
+    steady &= r.generation() == 1u && EngineTestAccess::cap_delay_frames(r.engine) == rate;
+  }
+  CHECK(steady);
+  CHECK_EQ(allocs, 0L);
+  const size_t a0 = argmax_abs(ring[0], click, click + 2 * rate);
+  const size_t a1 = argmax_abs(ring[1], click, click + 2 * rate);
+  std::printf("  denoise under a 1 s delay: click at ring %zu raw, %zu denoised (want %zu)\n", a0,
+              a1, static_cast<size_t>(click + rate));
+  CHECK_EQ(a0, click + rate);
+  CHECK_EQ(a1, click + rate);
+}
+
+// The last Denoise off, once its fade is over, gives the axis back: one more move, and the ring is
+// the live block again.
+void test_last_denoise_off_returns_the_axis(unsigned rate) {
+  BlockRig r(rate);
+  auto sig = [](uint64_t t, unsigned c) { return c < kInputs ? hnoise(t, c, 0.01f) : 0.0f; };
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Hard, 50));
+  while (r.ring.counter() < rate) r.block(sig);
+  CHECK_EQ(r.generation(), 1u);
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Off, 50));
+  int blocks = 0;
+  do {
+    r.block(sig);
+    ++blocks;
+  } while (!EngineTestAccess::adc_denoiser(r.engine, 1).idle() && blocks < 100);
+  CHECK(blocks > 0 && blocks < 100);
+  CHECK_EQ(r.generation(), 1u);
+  CHECK_EQ(EngineTestAccess::cap_delay_frames(r.engine), denoise_fft_size(rate));
+  bool live = true;
+  for (int b = 0; b < 4; ++b) {
+    const uint64_t n = r.block(sig);
+    CHECK_EQ(EngineTestAccess::cap_delay_frames(r.engine), 0u);
+    live &= ring_holds(r.ring, n, n + kPeriod, [&](uint64_t t, unsigned c) {
+      return c < kInputs ? r.in_at(static_cast<size_t>(t - n), c) : 0.0f;
+    });
+  }
+  CHECK(live);
+  CHECK_EQ(r.generation(), 2u);
+}
+
+// A gain step reaches the denoiser's estimate with the audio it applies to, so the noise stays down
+// rather than swelling back for ~2 s.
+void test_denoise_rides_a_gain_step(unsigned rate) {
+  BlockRig r(rate);
+  r.ctl.net.delay_frames.store(rate);
+  r.ctl.inputs[1].denoise.store(pack_denoise(Denoise::Hard, 50));
+  auto sig = [](uint64_t t, unsigned c) { return c <= 1 ? hnoise(t, 0, 0.01f) : 0.0f; };
+  const uint64_t step = 6ull * rate, from = step + rate + rate * 3 / 10, to = step + 3ull * rate;
+  std::vector<std::vector<float>> ring;
+  uint64_t taken = 0;
+  while (r.ring.counter() < to) {
+    if (r.ring.counter() >= step) {
+      r.ctl.inputs[0].gain_db.store(12.0f);
+      r.ctl.inputs[1].gain_db.store(12.0f);
+    }
+    const uint64_t n = r.block(sig);
+    if (n >= from) {
+      if (ring.empty()) taken = n;
+      take_ring(r, n, {0, 1}, ring);
+    }
+  }
+  double worst = -200.0;
+  const size_t w = rate / 20;
+  for (size_t s = 0; s + w <= ring[0].size(); s += w)
+    worst = std::max(worst, 20.0 * std::log10(rms_of(ring[1].data() + s, w) / rms_of(ring[0].data() + s, w)));
+  std::printf("  denoise after a +12 dB gain step: worst 50 ms at %.1f dB from %.2f s\n", worst,
+              static_cast<double>(taken - step - rate) / rate);
+  CHECK(worst <= -(kDenoiseDepthDb[3] - 3.0));
+}
+
+// A bound device input holds the axis back by its own margin plus the denoiser's latency, so that
+// a denoised device channel, written that much earlier, keeps the same margin.
+void test_device_delay_includes_the_denoiser(unsigned rate) {
+  const ChannelLayout saved = channels();
+  ChannelLayout l = saved;
+  l.device = 2;
+  set_channels(l);
+  {
+    BlockRig r(rate);
+    NetTimeline tl(1u << 16);
+    r.engine.set_input_timeline(channels().device_base(), &tl);
+    r.block([](uint64_t, unsigned) { return 0.0f; });
+    CHECK_EQ(EngineTestAccess::cap_delay_frames(r.engine),
+             static_cast<unsigned>(1ull * kDeviceInputDelayMs * rate / 1000) + denoise_fft_size(rate));
+    r.engine.set_input_timeline(channels().device_base(), nullptr);
+  }
+  set_channels(saved);
 }
 
 // A change of ctl.net.delay_frames moves the capture axis. The delay line restarts from silence,
@@ -1409,6 +1682,12 @@ int main() {
     test_block_without_a_net_server(rate);
     test_input_gain_mute_bypass_and_clamp(rate);
     test_denoise_removes_mains_hum(rate);
+    test_denoise_lands_on_the_ring_index(rate);
+    test_denoise_removes_noise_and_hum_in_the_ring(rate);
+    test_denoise_keeps_a_delayed_axis(rate);
+    test_last_denoise_off_returns_the_axis(rate);
+    test_denoise_rides_a_gain_step(rate);
+    test_device_delay_includes_the_denoiser(rate);
     test_capture_delay_realigns_the_ring(rate);
     test_capture_delay_shorter_than_a_block(rate);
     test_ping_log_names_where_the_ring_shows_it(rate);

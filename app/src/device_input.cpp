@@ -30,17 +30,15 @@ void sleep_ms(unsigned ms) {
 
 }  // namespace
 
-DeviceInput::DeviceInput(std::string id, std::string alsa, unsigned channels, Control& ctl,
-                         const AudioEngine& engine)
+DeviceInput::DeviceInput(std::string id, std::string alsa, unsigned channels,
+                         unsigned first_column, Control& ctl, const AudioEngine& engine)
     : id_(std::move(id)),
       alsa_(std::move(alsa)),
       channels_(channels),
       ctl_(ctl),
       engine_(engine),
-      clock_(engine.clock()) {
-  for (unsigned c = 0; c < channels_; ++c)
-    timelines_.push_back(std::make_unique<NetTimeline>(timeline_frames(engine.rate())));
-}
+      clock_(engine.clock()),
+      placer_(channels, first_column, timeline_frames(engine.rate()), engine.denoise_plan()) {}
 
 DeviceInput::~DeviceInput() { stop(); }
 
@@ -164,6 +162,9 @@ bool DeviceInput::open_pcm() {
   period_ = period;
   raw_.assign(period_ * channels_ * pcm_format_bytes(format_), 0);
   in_.assign(period_ * channels_, 0.0f);
+  // What the converter appends a read's worth to, so that streaming never allocates.
+  out_.reserve(channels_ * (static_cast<size_t>(static_cast<double>(period_) * (rate_ / rate) *
+                                                (1.0 + kAsrcTrimMax)) + 64));
   if ((err = snd_pcm_prepare(pcm_)) < 0) return fail("prepare", err);
   if ((err = snd_pcm_start(pcm_)) < 0) return fail("start", err);
 
@@ -292,6 +293,7 @@ bool DeviceInput::stream() {
       capturing_.store(true);
       if (m > out_next) continue;
       out_next -= m;
+      placer_.restart_at(out_next);
     }
     if (m == 0) continue;
     trim_ppm_.store(static_cast<float>((trim - 1.0) * 1e6));
@@ -300,21 +302,12 @@ bool DeviceInput::stream() {
     // frames there.
     // Until the engine has taken its first block with this input bound, it has not yet held the axis
     // back to make room for it, and every frame would be refused as late.
+    // Its denoisers still see every frame then, so they are not cold once it is.
     const uint64_t delay = ctl_.capture_delay.load(std::memory_order_relaxed);
-    if (delay == 0) {
-      out_next += m;
-      continue;
-    }
     const uint64_t reader = engine_now > delay ? engine_now - delay : 0;
-    const uint64_t guard = 2ull * engine_.period();
-    bool late = false;
-    chan_.resize(m);
-    for (unsigned c = 0; c < channels_; ++c) {
-      for (size_t i = 0; i < m; ++i) chan_[i] = out_[i * channels_ + c];
-      late |= timelines_[c]->write(out_next, chan_.data(), m, reader, guard, max_lead) !=
-              NetTimeline::Write::Ok;
-    }
-    if (late) late_.fetch_add(1);
+    if (placer_.write(out_.data(), m, out_next, ctl_, delay != 0, reader, 2ull * engine_.period(),
+                      max_lead))
+      late_.fetch_add(1);
     out_next += m;
   }
   return true;

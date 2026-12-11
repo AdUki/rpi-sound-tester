@@ -138,6 +138,7 @@ add_library(soundtester_core STATIC
   src/config.cpp
   src/denoiser.cpp
   src/device_input.cpp
+  src/device_placer.cpp
   src/devices.cpp
   src/engine_core.cpp
   src/generators.cpp

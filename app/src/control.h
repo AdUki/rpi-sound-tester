@@ -301,7 +301,8 @@ struct Control {
   PingLog ping_log;
   TimeAnchor anchor;
   // How far the capture axis is held back right now, in frames: the network delay, or at least
-  // kDeviceInputDelayMs while a device input is bound. Written by the audio thread only; a device
+  // kDeviceInputDelayMs + the denoiser's latency while a device input is bound, at least that
+  // latency while an analog input's Denoise runs. Written by the audio thread only; a device
   // input's thread reads it to know where the ring will read its frames.
   std::atomic<uint32_t> capture_delay{0};
 

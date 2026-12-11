@@ -347,7 +347,9 @@ inline constexpr int kSinkRtPriority = 60;
 //
 // While any is bound the capture axis is held back at least this much, so a frame captured now has
 // arrived before the ring reads it: the driver's period and queue, the converter's chunk and the
-// timeline's guard of two engine blocks all fit in it.
+// timeline's guard of two engine blocks all fit in it. The engine holds the axis back this much plus
+// the denoiser's latency (denoise_fft_size), so a device channel written that much earlier while
+// denoised keeps the same margin.
 inline constexpr unsigned kDeviceInputDelayMs = 150;
 // Device-input columns the network inputs always leave free, one stereo interface's worth. How many
 // there are past that is down to RAM (main.cpp) and board.json's optional device_inputs cap.

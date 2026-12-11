@@ -254,7 +254,7 @@ void Devices::scan() {
     in.label = label(d, per_card[d.card_id]);
     in.first = static_cast<unsigned>(first);
     in.present = true;
-    in.in = std::make_unique<DeviceInput>(d.id, d.alsa, count, ctl_, engine_);
+    in.in = std::make_unique<DeviceInput>(d.id, d.alsa, count, in.first, ctl_, engine_);
     {
       const DeviceHint* h = board_.hint(d.id);
       const auto it = input_sync_.find(d.id);

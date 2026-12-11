@@ -58,7 +58,9 @@ EngineCore::EngineCore(Control& ctl, RingBuffer& ring, Clock& clock, unsigned ra
       rate_(rate),
       generation_(generation),
       generation_at_(generation_at),
-      device_delay_(static_cast<unsigned>(1ull * kDeviceInputDelayMs * rate / 1000)) {}
+      device_delay_(static_cast<unsigned>(1ull * kDeviceInputDelayMs * rate / 1000) +
+                    denoise_fft_size(rate)),
+      dn_plan_(std::make_shared<const DenoisePlan>(rate)) {}
 
 void EngineCore::set_input_timeline(unsigned column, NetTimeline* timeline) {
   if (column < kMaxInputs) input_timelines_[column].store(timeline, std::memory_order_release);
@@ -122,6 +124,18 @@ void EngineCore::size_buffers(unsigned period, unsigned output_latency) {
   hum_lines_.assign(static_cast<size_t>(kMaxInputs) * 2 * hum_max_, 0.0f);
   hum_.fill(HumState{});
   identify_frames_ = static_cast<uint64_t>(kIdentifySeconds * rate_);
+  {
+    const unsigned local = channels().local;
+    adc_dn_.clear();
+    adc_dn_.reserve(local);
+    for (unsigned c = 0; c < local; ++c)
+      adc_dn_.emplace_back(dn_plan_, (c * dn_plan_->hop) / std::max(local, 1u));
+    dn_in_.assign(period, 0.0f);
+    dn_prime_.assign(dn_plan_->latency(), 0.0f);
+    dn_gain_.fill(1.0f);
+    dn_scale_.fill(1.0f);
+    dn_scale_at_.fill(0);
+  }
 }
 
 void EngineCore::hum_filter(unsigned c, float* col, size_t stride, size_t frames) {
@@ -184,7 +198,15 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     dev_tl[c] = input_timelines_[c].load(std::memory_order_acquire);
     any_device |= dev_tl[c] != nullptr;
   }
-  const unsigned delay = sync_capture_delay(any_device);
+  // Each ADC column's Denoise, once for the block. One still fading out counts as running: the
+  // delay it needs is held until it is idle.
+  uint8_t dz[kMaxInputs] = {};
+  bool adc_dn = false;
+  for (unsigned c = 0; c < lay.local && c < adc_dn_.size(); ++c) {
+    dz[c] = ctl_.inputs[c].denoise.load(std::memory_order_relaxed);
+    adc_dn |= denoise_level(dz[c]) != Denoise::Off || !adc_dn_[c].idle();
+  }
+  const unsigned delay = sync_capture_delay(any_device, adc_dn);
 
   // Outputs are routed from the live block, so a passthrough keeps its near-zero latency; the
   // ring gets the delayed one, so every channel in it shares a single axis. With no delay the
@@ -227,9 +249,10 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
   //
   // A sender that declared its stream un-mixable is left at unity: no slider, here or in
   // alsamixer, may touch a reference stimulus.
-  // Denoise on an ADC channel: the live block, which the outputs are routed from and the capture
-  // delay line carries into the ring, so both get the one filtered signal. (Device columns were
-  // filtered above, as they were read; network channels have no mains to hum.)
+  // Denoise on an ADC channel, Soft and up: the comb here, on the live block (zero latency), which
+  // the outputs are routed from and the capture delay line carries into the ring; the spectral
+  // stage in denoise_adc(), on the capture axis only. (Device columns were filtered above, as they
+  // were read; network channels have no mains to hum.)
   for (unsigned c = 0; c < lay.local; ++c) hum_filter(c, in_all + c, total, frames);
 
   auto input_gain = [this](unsigned c) {
@@ -242,6 +265,7 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
 
   for (unsigned c = 0; c < total; ++c) {
     const float g = input_gain(c);
+    if (c < adc_dn_.size()) note_adc_level(c, g, n);
     if (g == 1.0f) continue;  // unity: the common case, and bit-exact — do not touch the samples
     for (size_t i = 0; i < frames; ++i) {
       in_all[i * total + c] = clampf(g * in_all[i * total + c], -1.0f, 1.0f);
@@ -253,6 +277,7 @@ void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* 
     // trailing timeline read, which has not been through the gain loop above, so it gets the same
     // treatment here rather than a second version of the truth.
     apply_capture_delay(frames, in_all, ring_block);
+    if (adc_dn) denoise_adc(n, frames, dz, ring_block);
     for (unsigned c = lay.net_base(); c < total; ++c) {
       const float g = input_gain(c);
       if (g == 1.0f) continue;
@@ -352,9 +377,10 @@ void EngineCore::gen_view(uint64_t at, uint64_t rendered_at, size_t frames, cons
   }
 }
 
-unsigned EngineCore::sync_capture_delay(bool device_inputs) {
+unsigned EngineCore::sync_capture_delay(bool device_inputs, bool adc_denoise) {
   unsigned want = ctl_.net.delay_frames.load(std::memory_order_relaxed);
   if (device_inputs) want = std::max(want, device_delay_);
+  if (adc_denoise) want = std::max<unsigned>(want, dn_plan_->latency());
   want = std::min<unsigned>(want, static_cast<unsigned>(cap_delay_len_ ? cap_delay_len_ - 1 : 0));
   if (want != cap_delay_frames_) {
     // The capture axis just moved. Anything already frozen was measured against the old one, so
@@ -362,6 +388,9 @@ unsigned EngineCore::sync_capture_delay(bool device_inputs) {
     std::fill(cap_delay_.begin(), cap_delay_.end(), 0.0f);
     cap_delay_pos_ = 0;
     cap_delay_frames_ = want;
+    // What the denoisers had in flight was read out of the old line.
+    for (Denoiser& d : adc_dn_) d.reset();
+    dn_scale_.fill(1.0f);
     generation_at_.store(ring_.counter());
     generation_.fetch_add(1);
     ctl_.capture_delay.store(want, std::memory_order_relaxed);
@@ -387,6 +416,46 @@ void EngineCore::apply_capture_delay(size_t frames, const float* live, float* ri
       cap_delay_[wr * local + c] = live[i * total + c];
   }
   cap_delay_pos_ = (cap_delay_pos_ + frames) & cap_delay_mask_;
+}
+
+void EngineCore::note_adc_level(unsigned c, float g, uint64_t n) {
+  float r = 1.0f;
+  if (g != 0.0f && g != dn_gain_[c]) {
+    const float q = g / dn_gain_[c];
+    r = q * q;
+    dn_gain_[c] = g;
+  }
+  InputControl& in = ctl_.inputs[c];
+  if (in.level_step_db.load(std::memory_order_relaxed) != 0.0f)
+    r *= std::pow(10.0f, in.level_step_db.exchange(0.0f, std::memory_order_relaxed) / 10.0f);
+  if (r != 1.0f) {
+    dn_scale_[c] *= r;
+    dn_scale_at_[c] = n;
+  }
+}
+
+void EngineCore::denoise_adc(uint64_t n, size_t frames, const uint8_t* dz, float* ring_out) {
+  const unsigned local = channels().local, total = channels().total();
+  const size_t L = dn_plan_->latency(), d = cap_delay_frames_;
+  if (d < L) return;  // cannot happen: sync_capture_delay holds d >= L while any runs
+  const size_t base = cap_delay_pos_ - frames;  // the slot this block's first frame went into
+  auto slot = [&](size_t s, unsigned c) { return cap_delay_[(s & cap_delay_mask_) * local + c]; };
+  for (unsigned c = 0; c < local && c < adc_dn_.size(); ++c) {
+    Denoiser& dn = adc_dn_[c];
+    if (denoise_level(dz[c]) == Denoise::Off && dn.idle()) continue;  // ring_out holds the raw read
+    if (dn.idle()) {
+      // Switched on: its history is the L frames before its first input, out of the line.
+      for (size_t j = 0; j < L; ++j) dn_prime_[j] = slot(base - d + j, c);
+      dn.prime(dn_prime_.data(), L);
+      dn_scale_[c] = 1.0f;
+    } else if (dn_scale_[c] != 1.0f && n + frames > dn_scale_at_[c] + (d - L)) {
+      // The stepped audio reaches its input in this block (it reads d - L behind live).
+      dn.rescale(dn_scale_[c]);
+      dn_scale_[c] = 1.0f;
+    }
+    for (size_t i = 0; i < frames; ++i) dn_in_[i] = slot(base + i - (d - L), c);
+    dn.process(dn_in_.data(), 1, ring_out + c, total, frames, dz[c]);
+  }
 }
 
 }  // namespace st

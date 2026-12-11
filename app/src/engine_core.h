@@ -4,10 +4,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "constants.h"
 #include "control.h"
+#include "denoiser.h"
 #include "generators.h"
 #include "ring_buffer.h"
 #include "util/clock.h"
@@ -63,13 +65,17 @@ class EngineCore {
   float* in() { return in_.data(); }
   float* out8() { return out8_.data(); }
   uint64_t identify_frames() const { return identify_frames_; }
+  // The spectral denoiser's plan at the engine's rate, for the threads that run one of their own
+  // (a device input's). Built with the core, never changes.
+  const std::shared_ptr<const DenoisePlan>& denoise_plan() const { return dn_plan_; }
 
  private:
   friend struct EngineTestAccess;
 
-  // Picks up a change to ctl_.net.delay_frames, or to whether any device input is bound, and
+  // Picks up a change to ctl_.net.delay_frames, to whether any device input is bound, or to
+  // whether any analog input's Denoise runs (it needs a delay of at least its latency), and
   // returns the delay now in force.
-  unsigned sync_capture_delay(bool device_inputs);
+  unsigned sync_capture_delay(bool device_inputs, bool adc_denoise);
   // Writes the local channels of `ring_out` from `live` delayed by cap_delay_frames_, so that
   // ring index n means the same real-world instant on an ADC channel as on a network channel.
   void apply_capture_delay(size_t frames, const float* live, float* ring_out);
@@ -79,6 +85,15 @@ class EngineCore {
   // capture delay line then carries into the ring) or the device column read off its timeline
   // (before it is copied to the live block).
   void hum_filter(unsigned c, float* col, size_t stride, size_t frames);
+  // Denoise's spectral stage on the ADC columns of `ring_out` (the capture axis), after
+  // apply_capture_delay() has pushed this block: each running column's denoiser reads the delay line
+  // its latency L ahead of the capture read (d - L behind live), so its output, L late, lands on the
+  // very index the raw read would have. `dz`: each column's InputControl::denoise, loaded once.
+  void denoise_adc(uint64_t n, size_t frames, const uint8_t* dz, float* ring_out);
+  // An ADC column's gain for the block at live index `n`: a change (or a hardware step via
+  // level_step_db) is queued for its denoiser, to be applied when the changed audio reaches the
+  // denoiser's input.
+  void note_adc_level(unsigned c, float g, uint64_t n);
 
   Control& ctl_;
   RingBuffer& ring_;
@@ -95,12 +110,15 @@ class EngineCore {
   std::atomic<NetAudioServer*> net_{nullptr};
   std::array<std::atomic<RingBuffer*>, kMaxSinks> sink_rings_{};
   std::array<std::atomic<NetTimeline*>, kMaxInputs> input_timelines_{};  // by ring column
-  const unsigned device_delay_;  // kDeviceInputDelayMs, in frames
+  const unsigned device_delay_;  // kDeviceInputDelayMs + the denoiser's latency, in frames
+  const std::shared_ptr<const DenoisePlan> dn_plan_;
 
   // Two views of the same block, on the two axes this device has. `in_` is LIVE — what the card
   // just captured and what the network sender wants heard now — and is what outputs are routed
   // from, so a passthrough keeps its near-zero latency. `ring_block_` is the same audio on the
-  // CAPTURE axis, every channel delayed alike, and is the only thing the ring ever sees.
+  // CAPTURE axis, every channel delayed alike, and is the only thing the ring ever sees. The ring's
+  // ADC columns are also through the spectral denoiser while it runs, read L ahead out of the line;
+  // outputs keep the live, combed block.
   // With no delay configured the two are the same buffer and none of this costs anything.
   std::vector<float> in_;
   std::vector<float> ring_block_;
@@ -140,6 +158,14 @@ class EngineCore {
   std::array<HumState, kMaxInputs> hum_{};
   std::vector<float> hum_lines_;
   unsigned hum_max_ = 0;
+
+  // The spectral stage of the ADC columns (denoise_adc), one per local column, each with its own
+  // frame phase so their frames fall on different blocks.
+  std::vector<Denoiser> adc_dn_;
+  std::vector<float> dn_in_, dn_prime_;
+  std::array<float, kMaxInputs> dn_gain_{};      // the last nonzero gain each column had
+  std::array<float, kMaxInputs> dn_scale_{};     // a pending power ratio for its denoiser (1: none)
+  std::array<uint64_t, kMaxInputs> dn_scale_at_{};  // the live index the step came at
 };
 
 }  // namespace st

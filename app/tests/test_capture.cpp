@@ -9,6 +9,7 @@
 #include "channel_layout.h"
 #include "check.h"
 #include "constants.h"
+#include "denoiser.h"
 #include "generators.h"
 #include "genie.h"
 #include "rates.h"
@@ -583,9 +584,11 @@ void test_window_rejects_out_of_range(double rate) {
 // the bench's USB mics before the comb), each its own hiss (-50 dBFS: theirs after the comb was
 // -58; at -40 this tick is at the limit of what any correlator can find), and a tick (the ping
 // generator's, -26 dBFS peak) once a second, `delay` samples later on the second. Ring sample t
-// carries the tick of source sample t + 4096, like write_delayed.
+// carries the tick of source sample t + 4096, like write_delayed. With `denoise` on, each mic goes
+// through its own spectral denoiser first, its latency taken back out (as the engine does): ring
+// sample t is the denoiser's output for t.
 void write_mics(RingBuffer& ring, double rate, int64_t delay, uint64_t frames, float tick_peak,
-                bool steady_tone = false) {
+                bool steady_tone = false, Denoise denoise = Denoise::Off) {
   std::mt19937 rng(99);
   std::normal_distribution<float> hiss(0.0f, 0.003f);
   std::vector<float> tick(static_cast<size_t>(0.005 * rate));
@@ -608,15 +611,56 @@ void write_mics(RingBuffer& ring, double rate, int64_t delay, uint64_t frames, f
     return static_cast<float>(v);
   };
   const unsigned total = st::channels().total();
+  const size_t lat = denoise == Denoise::Off ? 0 : denoise_fft_size(static_cast<unsigned>(rate));
+  std::vector<float> mic[2];
+  for (auto& m : mic) m.resize(frames + lat + kPeriod);
+  for (uint64_t t = 0; t < mic[0].size(); ++t) {
+    const int64_t s = static_cast<int64_t>(t) + 4096;
+    mic[0][t] = stim(s) + hum(t, 0.0) + hiss(rng);
+    mic[1][t] = stim(s - delay) + 0.7f * hum(t, 0.4) + hiss(rng);
+  }
+  if (denoise != Denoise::Off) {
+    auto plan = std::make_shared<const DenoisePlan>(static_cast<unsigned>(rate));
+    for (auto& m : mic) {
+      Denoiser dn(plan);
+      std::vector<float> out(m.size());
+      dn.process(m.data(), 1, out.data(), 1, m.size(), pack_denoise(denoise, 50));
+      m.assign(out.begin() + lat, out.end());
+    }
+  }
   std::vector<float> block(kPeriod * total, 0.0f);
   for (uint64_t n = 0; n < frames; n += kPeriod) {
     for (unsigned i = 0; i < kPeriod; ++i) {
-      const uint64_t t = n + i;
-      const int64_t s = static_cast<int64_t>(t) + 4096;
-      block[i * total + 0] = stim(s) + hum(t, 0.0) + hiss(rng);
-      block[i * total + 1] = stim(s - delay) + 0.7f * hum(t, 0.4) + hiss(rng);
+      block[i * total + 0] = mic[0][n + i];
+      block[i * total + 1] = mic[1][n + i];
     }
     ring.write(block.data(), kPeriod);
+  }
+}
+
+// The same through the spectral denoiser (the ring as the engine writes it with Denoise on): the
+// tick is still found sample-exact, with the matching weighting and without it.
+void test_xcorr_finds_a_tick_through_the_denoiser(double rate) {
+  constexpr int64_t kDelay = 4321;
+  for (const Denoise d : {Denoise::Medium, Denoise::Hard}) {
+    RingBuffer ring(kRingFrames, st::channels().total(), 2 * kPeriod);
+    CaptureStore cap(ring, rate, kPeriod);
+    write_mics(ring, rate, kDelay, 400000, 0.05f, false, d);
+    const CaptureStatus cs = cap.freeze(0);
+    CHECK(cs.frozen);
+    const uint64_t every = static_cast<uint64_t>(rate);
+    // The third tick: the denoiser has its estimate by then.
+    const uint64_t start = cs.valid_start + 3 * every - 4096 - 2000;
+    const float k = denoise_strength(d);
+    const XcorrResult plain = cap.xcorr(0, 1, start, every - 4000);
+    const XcorrResult r = cap.xcorr(0, 1, start, every - 4000, 0, k, k);
+    std::cout << "  mics through the denoiser (" << denoise_name(d) << "), plain -> lag "
+              << plain.lag_samples << " (confidence " << plain.confidence << "), weighted -> lag "
+              << r.lag_samples << " (confidence " << r.confidence << ", peak " << r.peak << ")\n";
+    CHECK(r.ok);
+    CHECK(std::llabs(r.lag_samples - kDelay) <= 1);
+    CHECK(r.confidence > 3.0);
+    CHECK(r.peak > kPingMinPeak);
   }
 }
 
@@ -689,6 +733,7 @@ int main() {
     test_xcorr_ringing_tone_train_stays_on_the_true_interval(rate);
     test_xcorr_never_blesses_a_continuous_tone(rate);
     test_xcorr_denoise_finds_a_tick_under_hum(rate);
+    test_xcorr_finds_a_tick_through_the_denoiser(rate);
     test_xcorr_burst_onset_in_a_short_window(rate);
     test_xcorr_never_blesses_a_harmonic_rich_tone(rate);
     test_xcorr_never_blesses_a_very_low_tone(rate);
