@@ -1308,9 +1308,16 @@ function applyHwGain(p, g, help) {
 function wireHwGain(p, path, gainOf, help, done) {
   const el = $(p), sel = $(p + 'ctl');
   if (!el || !sel) return;
+  // Focus stays on the picker, so arrow keys go on stepping through it; a refusal puts the
+  // control in use back (applyHwGain leaves a focused picker alone).
   sel.onchange = () => put(path, {hw_control: sel.value || null})
-    .then(r => { sel.blur(); done(r); })
-    .catch(err => { toast(err.message); sel.blur(); applyHwGain(p, gainOf(), help); });
+    .then(done)
+    .catch(err => {
+      toast(err.message);
+      const g = gainOf();
+      if (g) setAttr(sel, 'value', g.control || '');
+      applyHwGain(p, g, help);
+    });
   let next = null;
   const send = v => {
     hwBusy[p] = true;
