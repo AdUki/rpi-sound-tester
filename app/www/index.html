@@ -164,38 +164,27 @@
 
 <section id="scope" class="panel">
   <div class="toolbar">
-    <div class="tgrp tgrp-cap">
+    <div class="tgrp tgrp-cap tgrow">
       <span class="tglabel">Capture</span>
       <button id="freeze" class="primary" title="Analyze pulls the full-resolution PCM buffer held on the device (the last several seconds) and holds it still — far more detail than the live 5 ms preview stream, so you can zoom in sample-by-sample and measure the delay between channels. Press again to go back to live.">Analyze</button>
       <button id="playpause">Pause</button>
       <button id="clear">Clear</button>
       <span id="capstate" class="live">live</span>
-      <span id="capdetail" class="muted"></span>
+      <span id="playgrp">
+        <button id="playcap" title="Play the captured audio in this browser: the span between cursors A and B, or the whole view when they are not both set. Full resolution, straight from the snapshot Analyze took.">&#9654; Play</button>
+        <select id="playsrc" title="What to play in this browser: one input (both ears), or the Delay pair (IN → IN) with its first input in the left ear and its second in the right"></select>
+        <label title="Repeat the span until Stop"><input type="checkbox" id="playloop"> Loop</label>
+      </span>
+    </div>
+    <div class="tgrp" id="wavectl">
+      <span class="tglabel">Wave</span>
+      <button id="vzoomout" class="zbtn" title="Vertical zoom out — shrink the waveform amplitude">&minus;</button>
+      <span class="zlvl"><span class="zkey">amp</span><span id="vzoomlevel" class="mono">1&times;</span></span>
+      <button id="vzoomin" class="zbtn" title="Vertical zoom in — magnify the waveform amplitude">+</button>
+      <button id="vzoomreset" title="Back to 1× amplitude">Reset</button>
     </div>
 
-    <div class="tgrp tgrp-del">
-      <span class="tglabel">Delay</span>
-      <select id="xa">
-        <option value="1" selected>IN 1</option><option value="2">IN 2</option>
-        <option value="3">IN 3</option><option value="4">IN 4</option>
-        <option value="5">IN 5</option><option value="6">IN 6</option>
-      </select>
-      <span class="arrow">&rarr;</span>
-      <select id="xb">
-        <option value="1">IN 1</option><option value="2" selected>IN 2</option>
-        <option value="3">IN 3</option><option value="4">IN 4</option>
-        <option value="5">IN 5</option><option value="6">IN 6</option>
-      </select>
-      <span id="measurewrap"><button id="measure">Measure</button></span>
-    </div>
-
-    <div class="tgrp tgrp-play" id="playgrp">
-      <span class="tglabel">Listen</span>
-      <select id="playsrc" title="What to play in this browser: one input (both ears), or the Delay pair with its first input in the left ear and its second in the right"></select>
-      <button id="playcap" title="Play the captured audio in this browser: the span between cursors A and B, or the whole view when they are not both set. Full resolution, straight from the snapshot Analyze took.">&#9654; Play</button>
-      <label title="Repeat the span until Stop"><input type="checkbox" id="playloop"> Loop</label>
-    </div>
-
+    <div class="tbreak"></div>
     <div class="tgrp tgrp-view">
       <span class="tglabel">View</span>
       <button id="zoomin">Zoom in</button>
@@ -204,26 +193,7 @@
       <span class="zlvl"><span class="zkey">span</span><span id="zoomlevel" class="mono">&mdash;</span></span>
     </div>
 
-    <div class="tbreak"></div>
-    <div class="tgrp tgrp-cur">
-      <span class="tglabel">Cursors</span>
-      <span class="cur"><span class="ckey ka">A</span><span id="curA" class="mono cval">—</span></span>
-      <span class="cur"><span class="ckey kb">B</span><span id="curB" class="mono cval">—</span></span>
-      <span class="cur"><span class="ckey">&Delta;</span><span id="curD" class="mono cvald">—</span></span>
-      <button id="clearcur">Clear cursors</button>
-      <label title="Overlay a time grid (and, on a spectrogram lane, a frequency grid) with units"><input type="checkbox" id="showruler"> Ruler</label>
-      <label title="Mark each ping's emission sample with a vertical line across every lane"><input type="checkbox" id="showpings"> Ping markers</label>
-    </div>
-  </div>
-  <div class="subbar">
-    <div class="tgrp" id="wavectl">
-      <span class="tglabel">Wave</span>
-      <button id="vzoomout" class="zbtn" title="Vertical zoom out — shrink the waveform amplitude">&minus;</button>
-      <span class="zlvl"><span class="zkey">amp</span><span id="vzoomlevel" class="mono">1&times;</span></span>
-      <button id="vzoomin" class="zbtn" title="Vertical zoom in — magnify the waveform amplitude">+</button>
-      <button id="vzoomreset" title="Back to 1× amplitude">Reset</button>
-    </div>
-    <div class="tgrp" id="sgctl">
+    <div class="tgrp tgrow" id="sgctl">
       <span class="tglabel">Spectrogram</span>
       <label>FFT
         <select id="sgfft"><option>1024</option><option selected>2048</option><option>4096</option></select>
@@ -240,10 +210,41 @@
       </label>
       <span id="sghover" class="mono muted">— Hz · — dBFS</span>
     </div>
+    <div class="tbreak"></div>
+    <div class="tgrp tgrp-cur tgrow">
+      <span class="tglabel">Cursors</span>
+      <span class="cur"><span class="ckey ka">A</span><span id="curA" class="mono cval">—</span></span>
+      <span class="cur"><span class="ckey kb">B</span><span id="curB" class="mono cval">—</span></span>
+      <span class="cur"><span class="ckey">&Delta;</span><span id="curD" class="mono cvald">—</span></span>
+      <button id="clearcur">Clear cursors</button>
+    </div>
   </div>
   <div id="scopemsg" class="muted small"></div>
-  <div id="xcorrout" class="result"></div>
-  <div id="lanes" class="lanes"></div>
+  <div id="delaybox" class="result">
+    <span class="tglabel">Delay</span>
+    <span id="delaypair">
+      <select id="xa">
+        <option value="1" selected>IN 1</option><option value="2">IN 2</option>
+        <option value="3">IN 3</option><option value="4">IN 4</option>
+        <option value="5">IN 5</option><option value="6">IN 6</option>
+      </select>
+      <span class="arrow">&rarr;</span>
+      <select id="xb">
+        <option value="1">IN 1</option><option value="2" selected>IN 2</option>
+        <option value="3">IN 3</option><option value="4">IN 4</option>
+        <option value="5">IN 5</option><option value="6">IN 6</option>
+      </select>
+    </span>
+    <div id="xcorrout"></div>
+    <span id="measurewrap"><button id="measure">Measure</button></span>
+  </div>
+  <div class="lanerow">
+    <span class="laneopts">
+      <label title="Overlay a time grid (and, on a spectrogram lane, a frequency grid) with units"><input type="checkbox" id="showruler"> Ruler</label>
+      <label title="Mark each ping's emission sample with a vertical line across every lane"><input type="checkbox" id="showpings"> Pings</label>
+    </span>
+    <div id="lanes" class="lanes"></div>
+  </div>
   <canvas id="scopecanvas" height="520"></canvas>
 </section>
 

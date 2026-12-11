@@ -181,6 +181,7 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     redrawSpectra();
+    fitDelayResult();
     if (srvFrozen()) invalidateWindows();   // the window fetch is sized to the canvas
     scopeDirty = true;
   }, 150);
@@ -734,8 +735,8 @@ function syncDelaySelects() {
   syncPlaySelect();
 }
 
-// The Listen picker: the Delay pair as L | R, then each enabled input on its own. Keeps the pick
-// (remembered across reloads) while it is still offered.
+// The Listen picker: the Delay pair (IN → IN) as L | R, then each enabled input on its own. Keeps
+// the pick (remembered across reloads) while it is still offered.
 function syncPlaySelect() {
   const sel = $('playsrc');
   if (!sel) return;
@@ -2242,19 +2243,16 @@ function updateFollow(keepPaused) {
   } else {
     paused = false;
   }
-  setCapState(paused ? 'paused' : 'live', paused ? 'press Play to catch up' : '');
+  setCapState(paused ? 'paused' : 'live');
 }
 
-// The state is one of three words, and the sentence that explains it lives in a separate slot
-// that clips. Both are rewritten on every mousemove of a pan, so skip a write that changes
-// nothing: a text node replaced 60 times a second dirties the toolbar's layout 60 times.
-function setCapState(kind, detail) {
-  const el = $('capstate'), d = $('capdetail');
-  if (el.textContent === kind && d.textContent === detail) return;
+// The state is one of three words. It is rewritten on every mousemove of a pan, so skip a write
+// that changes nothing: a text node replaced 60 times a second dirties the toolbar's layout 60 times.
+function setCapState(kind) {
+  const el = $('capstate');
+  if (el.textContent === kind) return;
   el.textContent = kind;
   el.className = kind;
-  d.textContent = detail;
-  d.title = detail;
   updatePlayPause();
   syncLaneToggles();
 }
@@ -2271,8 +2269,6 @@ function updatePlayPause() {
   b.classList.toggle('playing', playing);
 }
 
-const frozenDetail = cs => `at ${cs.freeze_sample} · ${(cs.valid_len / rate).toFixed(1)} s of history`;
-
 function scopeMsg(text) {
   const el = $('scopemsg');
   if (!el) return;
@@ -2280,16 +2276,21 @@ function scopeMsg(text) {
   el.title = text || '';   // daemon errors have no fixed length and the line clips
 }
 
-// The result box keeps its place in the layout whether or not it holds a result. Unhiding it
+// The Delay box keeps its place in the layout whether or not it holds a result. Unhiding it
 // used to move the canvas the moment you had finished lining the cursors up on it.
-const XCORR_IDLE = 'Press Analyze, then Measure. Bracket one ping with cursors A and B ' +
-  '(click sets A, right-click sets B), or leave the cursors clear to measure across the whole ' +
-  'view. The wheel zooms and a drag pans.';
-
 function clearResult() {
-  const el = $('xcorrout');
-  el.classList.remove('on');
-  el.textContent = XCORR_IDLE;
+  $('delaybox').classList.remove('on', 'stacked');
+  $('xcorrout').textContent = '';
+}
+
+// The result sits on one line between the pickers and Measure when it fits there; when it does
+// not, it moves to a line of its own under them (.stacked), rather than squeezing Measure or
+// wrapping beside it. Whether it fits is a measurement, so it is redone on every resize.
+function fitDelayResult() {
+  const box = $('delaybox'), out = $('xcorrout');
+  if (!box || !out) return;
+  box.classList.remove('stacked');
+  if (out.textContent && out.scrollWidth > out.clientWidth) box.classList.add('stacked');
 }
 
 // Frozen-mode cache: one window per visible lane, keyed by channel. Entries carry their own
@@ -2338,7 +2339,7 @@ function invalidateWindows() {
 function enterFrozen(cs) {
   state.capture = cs;
   $('freeze').textContent = 'Live';
-  setCapState('frozen', frozenDetail(cs));
+  setCapState('frozen');
   scopeMsg('');
   updateMeasureEnabled();
   updatePlayButton();
@@ -2357,7 +2358,7 @@ function enterLive() {
   clearTimeout(pingDelayTimer);
   pingDelays.clear();       // per-ping delays belong to the snapshot we just left
   $('freeze').textContent = 'Analyze';
-  setCapState('live', '');
+  setCapState('live');
   scopeMsg('');
   updateMeasureEnabled();
   stopPlay();   // Listen plays the snapshot; its button is disabled live, so it could not be stopped
@@ -2539,7 +2540,7 @@ function playheadSample() {
 
 // ----------------------------------------------------- per-ping delay (auto)
 //
-// With "Ping markers" on over a frozen snapshot, each visible ping's delay for the selected
+// With "Pings" on over a frozen snapshot, each visible ping's delay for the selected
 // IN a → IN b pair is cross-correlated automatically and printed under the wave — the same
 // measurement the Measure button does, run once per ping with the window auto-bracketed to that
 // single emission (this ping up to just before the next). There is no live path: cross-correlating
@@ -3522,7 +3523,7 @@ function initScope() {
     } else {
       held = true;
       paused = true;
-      setCapState('paused', 'press Play to catch up');
+      setCapState('paused');
     }
     scopeDirty = true;
   };
@@ -3564,7 +3565,7 @@ function initScope() {
     post('/capture/xcorr', {ch_a: a - 1, ch_b: b - 1, start: lo, len})
       .then(r => {
         const el = $('xcorrout');
-        el.classList.add('on');
+        $('delaybox').classList.add('on');
         // `confidence` is the winning correlation peak over its best rival, not a 0..1
         // probability: 1.0× means the runner-up is just as tall (ambiguous), > 3× is one clear
         // peak. Say so, so the ratio isn't misread as "100% sure".
@@ -3577,6 +3578,7 @@ function initScope() {
           `<strong>${inputLabel(a - 1)} &rarr; ${inputLabel(b - 1)}:</strong> ` +
           `<span class="mono">${r.lag_samples} samples = ${r.lag_ms.toFixed(3)} ms</span> ` +
           `<span class="muted">(peak ${c.toFixed(1)}&times; the next rival &mdash; ${verdict})</span>${warn}`;
+        fitDelayResult();
       })
       .catch(e => scopeMsg(e.message));
   };
@@ -4097,7 +4099,7 @@ api('/state').then(s => {
     view.start = state.capture.freeze_sample - view.len;
     enterFrozen(state.capture);
   } else {
-    setCapState('live', '');
+    setCapState('live');
     updatePlayPause();
   }
   clearResult();
