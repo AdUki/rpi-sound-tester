@@ -870,14 +870,15 @@ const DENOISE_HELP = 'For a microphone: takes steady noise (hiss, hum, fans, roo
 const DENOISE_DIM = 'Denoise removes steady tones from this input: THD+N and tone mean nothing ' +
   'while it is on';
 
-// THD+N and the tone readout dimmed while the input's Denoise is on.
+// THD+N and the tone readout dimmed while the input's Denoise is on. Run by the 5 s poll too, so
+// it writes only what changed.
 function applyDenoiseDim(ch, level) {
   const on = !!level && level !== 'off';
   for (const id of ['tone' + ch, 'thd' + ch]) {
     const el = $(id);
     if (!el) continue;
-    el.classList.toggle('denoised', on);
-    el.title = on ? DENOISE_DIM : '';
+    if (el.classList.contains('denoised') !== on) el.classList.toggle('denoised', on);
+    setAttr(el, 'title', on ? DENOISE_DIM : '');
   }
 }
 
@@ -4000,7 +4001,7 @@ function syncInputLevels(inputs) {
     if (m && document.activeElement !== m && m.checked !== !!i.mute) m.checked = !!i.mute;
     const dn = $('idn' + i.ch);
     if (dn && i.denoise && document.activeElement !== dn && dn.value !== i.denoise) dn.value = i.denoise;
-    if (dn && i.denoise) dn.dataset.cur = i.denoise;
+    if (dn && i.denoise && dn.dataset.cur !== i.denoise) dn.dataset.cur = i.denoise;
     if (i.denoise) applyDenoiseDim(i.ch, i.denoise);
     applyInputBypass(i);  // after the two above, or restoring the label would undo what it says
   });
