@@ -136,9 +136,9 @@ main { padding: 1rem; max-width: 1400px; margin: 0 auto; }
    where these three breakpoints come from; 260 px is the width at which a channel name and both
    Listen buttons still share one line. Six across would need 1620 px of content and main stops
    at 1368, so it is not reachable without widening main. */
-#inputs, #netinputs, .devins, #outputs, .sinkouts { --cols: 1; }
-@media (min-width: 564px)  { #inputs, #netinputs, .devins, #outputs, .sinkouts { --cols: 2; } }
-@media (min-width: 836px)  { #inputs, #netinputs, .devins                       { --cols: 3; } }
+#inputs, #netinputs, #netchans, .devins, #outputs, .sinkouts { --cols: 1; }
+@media (min-width: 564px)  { #inputs, #netinputs, #netchans, .devins, #outputs, .sinkouts { --cols: 2; } }
+@media (min-width: 836px)  { #inputs, #netinputs, #netchans, .devins                       { --cols: 3; } }
 @media (min-width: 1108px) { #outputs                                               { --cols: 4; } }
 /* Every sink's cards (built per sink by app.js, id <key>outs), sized like the four output cards
    above so L and R line up under OUT 1-2. */
@@ -158,7 +158,88 @@ main { padding: 1rem; max-width: 1400px; margin: 0 auto; }
   padding: 0.85rem;
   margin-bottom: 0.75rem;
 }
-.card.wide { max-width: 900px; }
+
+/* The settings panels (Network, Bluetooth, Configuration, System) lay their cards on one grid:
+   two columns once each can be 30rem wide, one below that. Cards in a row stretch to the row's
+   height, and a .stack (several cards sharing one column) gives its last card the slack, so the
+   bottoms of a row line up. .cols3 is the same with three narrower columns, for the generators. */
+.cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr));
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+/* Network: the settings are mostly prose and wrap happily; the plugin snippet is code and should not. */
+@media (min-width: 1100px) { .cols-5-7 { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); } }
+.cols3 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); }
+.cols > .card, .stack > .card { margin-bottom: 0; }
+/* System: the Engine table is far taller than Host and Maintenance on a 4-core Pi; stretching them
+   to it would only make an empty box. */
+.cols.top { align-items: start; }
+.cols.top .stack > .card:last-child { flex: none; }
+.stack { display: flex; flex-direction: column; gap: 0.75rem; min-width: 0; }
+.stack > .card:last-child { flex: 1 1 auto; }
+/* Two columns inside one card (Ping: its settings beside its log), no card chrome or spacing. */
+.cols.inner { gap: 0.5rem 1.5rem; margin-bottom: 0; }
+.cols.inner > div { min-width: 0; }
+.cols.inner h4:first-child { margin-top: 0; }
+
+/* A card's prose: one size and one rhythm everywhere, whatever sits around it. */
+:is(#net, #bt, #config, #sys) .card p { margin: 0 0 0.6rem; }
+:is(#net, #bt, #config, #sys) .card > :last-child, .cols.inner > div > :last-child { margin-bottom: 0; }
+:is(.cols, .stack, .panel) > .card > :is(h3, .chan-head:first-child) { margin-bottom: 0.6rem; }
+/* A title row carrying a pill or a button is held to the h3's own height (the control overhangs
+   it evenly), so every card's title sits at the same height as its neighbour's. */
+:is(.cols, .stack, .panel) > .card > .chan-head:first-child { height: 1.5rem; }
+
+/* Settings as a two-column form: every name in one column, every control lined up in the next.
+   A field is a <label> (or a .field <div> when the row holds more than one control) whose
+   .fl is the name and .ctl the controls; display:contents hands both straight to the grid. */
+.form {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0.75rem 0;
+}
+.form > label, .form > .field { display: contents; margin: 0; }
+.form .fl { color: var(--muted); margin: 0; }
+.form .ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.45rem;
+  min-width: 0;
+  min-height: 2rem;
+  color: var(--fg);
+}
+.form .ctl label { display: inline-flex; align-items: center; gap: 0.45rem; margin: 0; color: var(--fg); }
+.form .ctl input, .form .ctl select, .form .ctl button { margin: 0; }
+.form .ctl > .muted.small, .form .ctl > .mono.small { margin-left: 0.4rem; }
+.form input[type="number"] { width: 6.5em; }
+.form input[type="text"] { width: 14em; max-width: 100%; }
+.form input[type="checkbox"] { margin: 0; }
+.form > .field > div { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 420px) {
+  .form { grid-template-columns: minmax(0, 1fr); gap: 0.15rem; }
+  .form .ctl { margin-bottom: 0.45rem; }
+}
+
+/* A card's buttons and the message they leave, on one line at the bottom. */
+/* Network input's only message is a failure (the port could not be opened). */
+#netmsg { color: var(--bad); }
+
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; }
+
+pre {
+  background: var(--well);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0.6rem 0.75rem;
+  margin: 0;
+  overflow-x: auto;
+  scrollbar-color: var(--line) transparent;
+}
 
 /* nowrap, not wrap: a long channel name used to push the Listen buttons onto a second line,
    and a grid row stretches every card to its tallest — so one long name grew all six. */
@@ -264,8 +345,6 @@ input[type="number"], input[type="text"], select {
   font: inherit;
 }
 input[type="range"] { vertical-align: middle; width: 140px; }
-.buflen { color: var(--muted); white-space: nowrap; }
-.buflen input[type="number"] { width: 5em; padding: 0.2rem 0.35rem; }
 
 button {
   background: var(--panel);
@@ -463,11 +542,18 @@ button.on { background: var(--good); border-color: var(--good); color: #05170f; 
 .zbtn { min-width: 2.1rem; padding: 0.3rem 0.6rem; font-weight: 600; text-align: center; }
 
 .maps { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
-.maps label { display: flex; align-items: center; gap: 0.5rem; }
+.maps h4 { margin-top: 0.25rem; }
+.maps label { display: grid; grid-template-columns: 6rem auto; justify-content: start; align-items: center; margin: 0.3rem 0; }
+.maps label select { margin: 0; }
 
 table { border-collapse: collapse; width: 100%; }
-td { padding: 0.3rem 0.6rem 0.3rem 0; border-bottom: 1px solid var(--line); }
-td:first-child { color: var(--muted); width: 40%; }
+th, td { padding: 0.35rem 0.75rem 0.35rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+th { color: var(--muted); font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
+th:last-child, td:last-child { padding-right: 0; }
+tr:last-child td { border-bottom: none; }
+#systable td:first-child { color: var(--muted); width: 40%; }
+#devtable td:first-child { width: 34%; }
+#devtable td.mono { white-space: nowrap; }
 
 .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 /* A boosted input is not showing what the device under test actually sent, so colour the readout. */
@@ -526,7 +612,7 @@ td:first-child { color: var(--muted); width: 40%; }
 }
 .corelabel {
   color: var(--muted);
-  min-width: 2.6rem;
+  flex: 0 0 2.6rem;
 }
 .corebar {
   flex: 1;
@@ -543,23 +629,20 @@ td:first-child { color: var(--muted); width: 40%; }
   background: var(--good);
 }
 .corefill.hot { background: var(--warn); }
+/* One width for every row's value, so the bars all end at the same x. */
 .coreval {
   color: var(--muted);
-  min-width: 6.5rem;
+  flex: 0 0 5ch;
   text-align: right;
+  white-space: nowrap;
 }
+#mem p { margin: 0.6rem 0 0; }
 
 /* ---- Bluetooth --------------------------------------------------------------------------------- */
 .chan-head h3 { margin: 0; }
-.btrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.1rem 1.25rem; }
-.btrow label { display: inline-flex; align-items: center; margin: 0.3rem 0; }
-.btrow label.en { color: var(--fg); gap: 0.3rem; cursor: pointer; }
-.btrow label.en input { margin: 0; }
-#btname { width: 14em; }
-#btdisctime { width: 5.5em; }
 
-.btdevices { --cols: 1; }
-@media (min-width: 700px) { .btdevices { --cols: 2; } }
+/* The device list shares a row with the settings, so it fills its own card, not the viewport. */
+.btdevices { grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr)); }
 .btdev .chan-head { margin-bottom: 0.2rem; }
 .btdev .btsub { display: flex; justify-content: space-between; gap: 0.5rem; }
 .btdev .btmeta { display: flex; flex-wrap: wrap; gap: 0.3rem; margin: 0.45rem 0 0.2rem; }

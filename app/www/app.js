@@ -1672,7 +1672,7 @@ function buildNet() {
   // The count is fixed when the daemon starts (an older one has no say in it at all): a new one is
   // saved for the next start, which the button brings about.
   const haveCount = state.limits.net_inputs_max !== undefined;
-  $('netcount').closest('.btrow').hidden = !haveCount;
+  $('netcount').closest('.field').hidden = !haveCount;
   if (haveCount) {
     $('netcount').min = state.limits.net_inputs_min;
     $('netcount').max = state.limits.net_inputs_max;
@@ -1694,8 +1694,7 @@ function buildNet() {
       netState = Object.assign(netState || {}, r);
       // A bind that failed still returns 200 with the reason in `error`; say so rather than
       // leaving the checkbox looking as though it took.
-      $('netmsg').textContent = r.error ? r.error
-                              : r.enabled ? `listening on ${r.port}` : 'off';
+      $('netmsg').textContent = r.error || '';
       renderNetSnippet();
     }).catch(e => { $('netmsg').textContent = e.message; });
   };
@@ -1776,7 +1775,7 @@ function refreshNet() {
     renderNetCount();
     if (!$('netmsg').textContent || netPollOwnsMsg) {
       netPollOwnsMsg = true;
-      $('netmsg').textContent = n.error ? n.error : n.enabled ? `listening on ${n.port}` : 'off';
+      $('netmsg').textContent = n.error || '';
     }
     renderNetSnippet();
 
@@ -3678,9 +3677,9 @@ function renderHost(s) {
          <span class="corelabel mono">ram</span>
          <div class="corebar"><div class="corefill${pct >= 90 ? ' hot' : ''}"
               style="width:${pct.toFixed(1)}%"></div></div>
-         <span class="coreval mono">${fmtMB(m.used_kb)} / ${fmtMB(m.total_kb)}</span>
+         <span class="coreval mono">${pct.toFixed(0)}%</span>
        </div>
-       <p class="muted">${fmtMB(m.available_kb)} available</p>`;
+       <p class="muted small">RAM ${fmtMB(m.used_kb)} used of ${fmtMB(m.total_kb)}, ${fmtMB(m.available_kb)} available</p>`;
   }
 }
 
@@ -3787,7 +3786,7 @@ function buildDevices() {
     return u.join(', ') || '—';
   };
   $('devtable').innerHTML = devs.length
-    ? '<tr><th>Device</th><th>ALSA</th><th></th><th>Used as</th></tr>' +
+    ? '<tr><th>Device</th><th>ALSA</th><th>Direction</th><th>Used as</th></tr>' +
       devs.map(d => `<tr><td>${esc(d.label)}${d.usb ? ' <span class="pill">USB</span>' : ''}` +
         `<br><span class="muted small">${esc(d.card_name)}: ${esc(d.name)}</span></td>` +
         `<td class="mono small">${esc(d.alsa)}</td><td class="small">${dir(d)}</td>` +

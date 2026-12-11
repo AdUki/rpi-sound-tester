@@ -249,223 +249,279 @@
 </section>
 
 <section id="net" class="panel">
-  <div class="card wide">
-    <h3>Network inputs</h3>
-    <p class="muted small">Any Linux machine on the network can feed audio in through the
-      <span class="mono">soundtester</span> ALSA plugin, and it arrives as an ordinary input
-      channel: metered, visible in the scope, routable to an output, and a valid operand for a
-      delay measurement against a real input.</p>
-    <p class="muted small">Each packet names the exact sample it is to be played at, so the
-      tester places it on the same sample axis as its own ADCs. Local capture is held back by the
-      <em>alignment delay</em> below to make room for the network to deliver in time — which is why
-      that number is a whole second by default rather than as small as possible. It costs nothing
-      in accuracy: a delay measured between a network channel and a real input is the true path
-      delay, with the alignment removed.</p>
-    <label class="en" title="Accept network senders"><input type="checkbox" id="neten"> Enable network input</label>
-    <label>Alignment delay <input id="netdelay" type="number" min="0" max="2000" step="50"> ms</label>
-    <label>Port <input id="netport" type="number" min="1" max="65535" step="1"></label>
-    <label title="A sender's inputs are kept for it while it is away, so it comes back to the same ones. After this many minutes without it they are removed from the list. 0 keeps them until removed by hand.">Forget gone senders after
-      <input id="netforget" type="number" min="0" max="10080" step="5"> min (0 = never)</label>
-    <span id="netmsg" class="muted small"></span>
-    <div class="btrow">
-      <label title="How many network inputs there are. Each one keeps its own stretch of the capture ring in RAM whether or not anything is sent to it, so the count is fixed when the tester starts.">Network inputs
-        <input id="netcount" type="number" min="1" max="24" step="1"></label>
-      <button id="netrestart" hidden title="Restart the tester's software (not the board) so the new count takes effect">Restart to apply</button>
-      <span id="netcountmsg" class="muted small"></span>
+  <div class="cols cols-5-7">
+    <div class="card">
+      <h3>Network inputs</h3>
+      <p class="muted small">Any Linux machine on the network can feed audio in through the
+        <span class="mono">soundtester</span> ALSA plugin, and it arrives as an ordinary input
+        channel: metered, visible in the scope, routable to an output, and a valid operand for a
+        delay measurement against a real input.</p>
+      <p class="muted small">Each packet names the exact sample it is to be played at, so the
+        tester places it on the same sample axis as its own ADCs. Local capture is held back by the
+        <em>alignment delay</em> below to make room for the network to deliver in time — which is why
+        that number is a whole second by default rather than as small as possible. It costs nothing
+        in accuracy: a delay measured between a network channel and a real input is the true path
+        delay, with the alignment removed.</p>
+      <div class="form">
+        <label title="Accept network senders"><span class="fl">Network input</span>
+          <span class="ctl"><input type="checkbox" id="neten"> enabled
+            <span id="netmsg" class="small"></span></span></label>
+        <label><span class="fl">Alignment delay</span>
+          <span class="ctl"><input id="netdelay" type="number" min="0" max="2000" step="50"> ms</span></label>
+        <label><span class="fl">Port</span>
+          <span class="ctl"><input id="netport" type="number" min="1" max="65535" step="1"></span></label>
+        <label title="A sender's inputs are kept for it while it is away, so it comes back to the same ones. After this many minutes without it they are removed from the list. 0 keeps them until removed by hand."><span class="fl">Forget gone senders after</span>
+          <span class="ctl"><input id="netforget" type="number" min="0" max="10080" step="5"> min
+            <span class="muted small">0 = never</span></span></label>
+        <div class="field" title="How many network inputs there are. Each one keeps its own stretch of the capture ring in RAM whether or not anything is sent to it, so the count is fixed when the tester starts.">
+          <label class="fl" for="netcount">Network inputs</label>
+          <span class="ctl"><input id="netcount" type="number" min="1" max="24" step="1">
+            <button id="netrestart" hidden title="Restart the tester's software (not the board) so the new count takes effect">Restart to apply</button>
+            <span id="netcountmsg" class="muted small"></span></span>
+        </div>
+      </div>
+      <p id="netna" class="muted small" hidden>This device's firmware has no network input —
+        reflash to enable it.</p>
     </div>
-    <p id="netna" class="muted small" hidden>This device's firmware has no network input —
-      reflash to enable it.</p>
+    <div class="card">
+      <h3>On the sending machine</h3>
+      <p class="muted small">Build and install the plugin from the project's
+        <span class="mono">alsa-plugin/</span> directory (<span class="mono">make plugin
+        plugin-install</span>), then play to it. It advertises only what this device can really do,
+        exactly as <span class="mono">hw</span> does, so wrap it in <span class="mono">plug:</span>
+        for arbitrary files.</p>
+      <pre id="netsnippet" class="mono small"></pre>
+    </div>
   </div>
-  <div class="card wide">
+  <div class="card">
     <h3>Senders</h3>
-    <div id="netchans" class="grid" style="--cols:2"></div>
-  </div>
-  <div class="card wide">
-    <h3>On the sending machine</h3>
-    <p class="muted small">Build and install the plugin from the project's
-      <span class="mono">alsa-plugin/</span> directory (<span class="mono">make plugin
-      plugin-install</span>), then play to it. It advertises only what this device can really do,
-      exactly as <span class="mono">hw</span> does, so wrap it in <span class="mono">plug:</span>
-      for arbitrary files.</p>
-    <pre id="netsnippet" class="mono small"></pre>
+    <div id="netchans" class="grid"></div>
   </div>
 </section>
 
 <section id="bt" class="panel">
-  <div class="card wide">
-    <div class="chan-head">
-      <h3 class="chan-name">Bluetooth</h3>
-      <span id="btadapterstate" class="pill">—</span>
-    </div>
-    <p class="muted small">The Pi's own radio, both ways: a paired speaker or headphones become the
-      <a href="#" data-tab="out" data-scroll="skbluetoothsec">Bluetooth output</a>, and a phone or laptop that plays to this
-      device becomes a pair of network inputs. Both share the sample axis with every other input
-      and output.</p>
-    <div class="btrow">
-      <label class="en"><input type="checkbox" id="bten"> Radio on</label>
-      <label>Name <input type="text" id="btname" maxlength="248" placeholder="the hostname"></label>
-      <span id="btaddr" class="mono small muted"></span>
-    </div>
-    <div class="btrow">
-      <label class="en" title="Let phones and laptops find this device in their Bluetooth list">
-        <input type="checkbox" id="btdisc"> Discoverable</label>
-      <label>for <input type="number" id="btdisctime" min="0" max="3600" step="30"> s</label>
-      <span id="btdiscleft" class="muted small"></span>
-    </div>
-    <div class="btrow">
-      <label class="en" title="Let a device that finds this one pair with it. Every pairing is accepted.">
-        <input type="checkbox" id="btpairable"> Pairable</label>
-    </div>
-    <div id="btmsg" class="muted small"></div>
-  </div>
+  <div class="cols">
+    <div class="stack">
+      <div class="card">
+        <div class="chan-head">
+          <h3 class="chan-name">Bluetooth</h3>
+          <span id="btadapterstate" class="pill">—</span>
+        </div>
+        <p class="muted small">The Pi's own radio, both ways: a paired speaker or headphones become the
+          <a href="#" data-tab="out" data-scroll="skbluetoothsec">Bluetooth output</a>, and a phone or laptop that plays to this
+          device becomes a pair of network inputs. Both share the sample axis with every other input
+          and output.</p>
+        <div class="form">
+          <label><span class="fl">Radio</span>
+            <span class="ctl"><input type="checkbox" id="bten"> on</span></label>
+          <label><span class="fl">Name</span>
+            <span class="ctl"><input type="text" id="btname" maxlength="248" placeholder="the hostname">
+              <span id="btaddr" class="mono small muted"></span></span></label>
+          <div class="field" title="Let phones and laptops find this device in their Bluetooth list">
+            <label class="fl" for="btdisc">Discoverable</label>
+            <span class="ctl"><input type="checkbox" id="btdisc">
+              <label>for <input type="number" id="btdisctime" min="0" max="3600" step="30"> s</label>
+              <span id="btdiscleft" class="muted small"></span></span>
+          </div>
+          <label title="Let a device that finds this one pair with it. Every pairing is accepted."><span class="fl">Pairable</span>
+            <span class="ctl"><input type="checkbox" id="btpairable"> every pairing is accepted</span></label>
+        </div>
+        <div id="btmsg" class="muted small"></div>
+      </div>
 
-  <div class="card wide">
-    <div class="chan-head">
-      <h3 class="chan-name">Devices</h3>
-      <button id="btscan">Scan</button>
+      <div class="card">
+        <h3>Bluetooth input</h3>
+        <p class="muted small">Audio a phone or laptop plays to this device lands on two adjacent
+          network inputs, named after it, on the same sample axis as the ADCs. Like a network sender it
+          needs the <a href="#" data-tab="net">alignment delay</a>, which this turns on. Bluetooth's
+          jitter is large, so leave the delay at a second.</p>
+        <div class="form">
+          <label><span class="fl">Take audio</span>
+            <span class="ctl"><input type="checkbox" id="btinen"> from Bluetooth</span></label>
+          <div class="field"><span class="fl">State</span><div id="btinstate" class="small mono"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Bluetooth output</h3>
+        <p class="muted small">Plays what is routed to it on the
+          <a href="#" data-tab="out" data-scroll="skbluetoothsec">Outputs</a> tab. Its latency is held
+          constant up to the Bluetooth stack; the codec and the radio add more, which the speaker
+          reports and which is not constant, so calibrate with a ping before trusting an absolute
+          delay.</p>
+        <div class="form">
+          <label><span class="fl">Play to</span>
+            <span class="ctl"><select id="btoutdev"></select></span></label>
+          <div class="field"><span class="fl">State</span><div id="btoutstate" class="small mono"></div></div>
+        </div>
+      </div>
     </div>
-    <p class="muted small">Scanning lists devices that are in pairing mode nearby, for a minute.
-      A speaker usually needs its Bluetooth button held until it blinks. To pair a phone, make this
-      device discoverable instead and pick it on the phone; the tester accepts it.</p>
-    <div id="btdevices" class="grid btdevices"></div>
-  </div>
 
-  <div class="card wide">
-    <h3>Bluetooth input</h3>
-    <p class="muted small">Audio a phone or laptop plays to this device lands on two adjacent
-      network inputs, named after it, on the same sample axis as the ADCs. Like a network sender it
-      needs the <a href="#" data-tab="net">alignment delay</a>, which this turns on. Bluetooth's
-      jitter is large, so leave the delay at a second.</p>
-    <label class="en"><input type="checkbox" id="btinen"> Take audio from Bluetooth</label>
-    <div id="btinstate" class="small mono"></div>
-  </div>
-
-  <div class="card wide">
-    <h3>Bluetooth output</h3>
-    <p class="muted small">Plays what is routed to it on the
-      <a href="#" data-tab="out" data-scroll="skbluetoothsec">Outputs</a> tab. Its latency is held
-      constant up to the Bluetooth stack; the codec and the radio add more, which the speaker
-      reports and which is not constant, so calibrate with a ping before trusting an absolute
-      delay.</p>
-    <label>Play to <select id="btoutdev"></select></label>
-    <div id="btoutstate" class="small mono"></div>
+    <div class="card">
+      <div class="chan-head">
+        <h3 class="chan-name">Devices</h3>
+        <button id="btscan">Scan</button>
+      </div>
+      <p class="muted small">Scanning lists devices that are in pairing mode nearby, for a minute.
+        A speaker usually needs its Bluetooth button held until it blinks. To pair a phone, make this
+        device discoverable instead and pick it on the phone; the tester accepts it.</p>
+      <div id="btdevices" class="grid btdevices"></div>
+    </div>
   </div>
 </section>
 
 <section id="config" class="panel">
-  <div class="card">
-    <h3>Capture buffer</h3>
-    <p class="muted small">How many seconds of full-resolution PCM the device holds when you press
-      <em>Analyze</em> on the scope. Longer means more history to inspect, but more RAM and a slower
-      freeze. Takes effect on the next Analyze.</p>
-    <label id="buflenwrap" class="buflen" hidden>Analyze buffer
-      <input id="buflen" type="number" min="0.5" step="0.5"> s
-      <span id="buflenmax" class="muted small"></span></label>
-    <p id="buflenna" class="muted small" hidden>This device's firmware doesn't support a configurable
-      capture buffer — reflash to enable it.</p>
-  </div>
-  <div class="card">
-    <h3>Sine</h3>
-    <label>Frequency <input type="number" id="sinefreq" min="1" max="40000" step="1"> Hz</label>
-    <label>Level <input type="range" id="sinelevel" min="-60" max="0" step="0.5">
-      <span id="sinelevelv" class="mono val"></span> dBFS</label>
-    <p class="muted small">996.09 Hz is bin-centred at 96 and 48 kHz / 8192 — use it for clean THD+N.</p>
-  </div>
-  <div class="card">
-    <h3>Noise</h3>
-    <label>Mode
-      <select id="noisemode"><option value="white">white</option><option value="pink">pink</option></select>
-    </label>
-    <label>Level <input type="range" id="noiselevel" min="-60" max="0" step="0.5">
-      <span id="noiselevelv" class="mono val"></span> dBFS</label>
-    <p class="muted small">Pink uses the Kellett filter, tuned for 44.1 kHz: at 96 kHz the slope
-      tilts by a couple of dB across the band.</p>
-  </div>
-  <div class="card">
-    <h3>Ping <span class="muted">(multiroom)</span></h3>
-    <p class="muted small">Pick the ping sound — <em>tick</em>, <em>bing</em>, <em>bong</em> or
-      <em>buk</em> — straight from an output's <strong>Source</strong> list. Interval and level
-      below apply to whichever one is playing.</p>
-    <label>Interval <input type="number" id="pinginterval" min="0.5" max="60" step="0.5"> s</label>
-    <label>Level <input type="range" id="pinglevel" min="-60" max="0" step="0.5">
-      <span id="pinglevelv" class="mono val"></span> dBFS</label>
-    <p class="muted small"><em>tick</em> (3 kHz, sharp) decays fast enough for an
-      unambiguous correlation peak — measure with it. <em>bing</em> (1 kHz, 60 ms) and <em>bong</em>
-      (440 Hz, 250 ms) ring for many cycles and are meant to be heard, not measured.
-      <em>buk</em> is the tick at 60 Hz (250 ms): the same sharp ring-down in a band only a
-      subwoofer plays.</p>
-    <h4>Recent emissions</h4>
-    <div id="pinglog" class="mono small"></div>
-  </div>
-  <div class="card">
-    <h3>Music</h3>
-    <p class="muted small">A 12.8 s loop of <em>Ode to Joy</em> with a bass line. It is there to
-      be heard: route it to a speaker, a TV or an amplifier to check it plays. Pick
-      <strong>Music</strong> from an output's Source list.</p>
-    <label>Level <input type="range" id="musiclevel" min="-60" max="0" step="0.5">
-      <span id="musiclevelv" class="mono val"></span> dBFS</label>
-  </div>
-
-  <div id="mapcard" class="card wide">
-    <h3>Channel map</h3>
-    <p class="muted">
-      The Octo's TDM slots can rotate after an I2S sync error, so what the driver calls
-      channel 1 is not always physical input 1. Play <em>Identify</em> on an output and
-      listen, or watch the input meters, then remap here. Slots must stay distinct.
-    </p>
-    <div class="maps">
-      <div>
-        <h4>Inputs</h4>
-        <div id="imap"></div>
-      </div>
-      <div>
-        <h4>Outputs</h4>
-        <div id="omap"></div>
+  <div class="cols cols3">
+    <div class="card">
+      <h3>Sine</h3>
+      <p class="muted small">996.09 Hz is bin-centred at 96 and 48 kHz / 8192 — use it for clean THD+N.</p>
+      <div class="form">
+        <label><span class="fl">Frequency</span>
+          <span class="ctl"><input type="number" id="sinefreq" min="1" max="40000" step="1"> Hz</span></label>
+        <label><span class="fl">Level</span>
+          <span class="ctl"><input type="range" id="sinelevel" min="-60" max="0" step="0.5">
+            <span id="sinelevelv" class="mono val"></span> dBFS</span></label>
       </div>
     </div>
-    <button id="savemap" class="primary">Apply mapping</button>
-    <span id="mapmsg" class="muted"></span>
+    <div class="card">
+      <h3>Noise</h3>
+      <p class="muted small">Pink uses the Kellett filter, tuned for 44.1 kHz: at 96 kHz the slope
+        tilts by a couple of dB across the band.</p>
+      <div class="form">
+        <label><span class="fl">Mode</span>
+          <span class="ctl"><select id="noisemode"><option value="white">white</option><option value="pink">pink</option></select></span></label>
+        <label><span class="fl">Level</span>
+          <span class="ctl"><input type="range" id="noiselevel" min="-60" max="0" step="0.5">
+            <span id="noiselevelv" class="mono val"></span> dBFS</span></label>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Music</h3>
+      <p class="muted small">A 12.8 s loop of <em>Ode to Joy</em> with a bass line. It is there to
+        be heard: route it to a speaker, a TV or an amplifier to check it plays. Pick
+        <strong>Music</strong> from an output's Source list.</p>
+      <div class="form">
+        <label><span class="fl">Level</span>
+          <span class="ctl"><input type="range" id="musiclevel" min="-60" max="0" step="0.5">
+            <span id="musiclevelv" class="mono val"></span> dBFS</span></label>
+      </div>
+    </div>
   </div>
 
-  <div class="card wide">
-    <h3>Boot defaults</h3>
-    <p class="muted">
-      The root filesystem is read-only and settings live in RAM: the device always boots
-      into a known state. Save writes the current routing, generators and mapping to the
-      data partition so the next boot starts from them.
-    </p>
-    <button id="save" class="primary">Save as boot defaults</button>
-    <span id="cfgmsg" class="muted"></span>
+  <div class="card">
+    <h3>Ping <span class="muted">(multiroom)</span></h3>
+    <div class="cols inner">
+      <div>
+        <p class="muted small">Pick the ping sound — <em>tick</em>, <em>bing</em>, <em>bong</em> or
+          <em>buk</em> — straight from an output's <strong>Source</strong> list. Interval and level
+          below apply to whichever one is playing.</p>
+        <div class="form">
+          <label><span class="fl">Interval</span>
+            <span class="ctl"><input type="number" id="pinginterval" min="0.5" max="60" step="0.5"> s</span></label>
+          <label><span class="fl">Level</span>
+            <span class="ctl"><input type="range" id="pinglevel" min="-60" max="0" step="0.5">
+              <span id="pinglevelv" class="mono val"></span> dBFS</span></label>
+        </div>
+        <p class="muted small"><em>tick</em> (3 kHz, sharp) decays fast enough for an
+          unambiguous correlation peak — measure with it. <em>bing</em> (1 kHz, 60 ms) and <em>bong</em>
+          (440 Hz, 250 ms) ring for many cycles and are meant to be heard, not measured.
+          <em>buk</em> is the tick at 60 Hz (250 ms): the same sharp ring-down in a band only a
+          subwoofer plays.</p>
+      </div>
+      <div>
+        <h4>Recent emissions</h4>
+        <div id="pinglog" class="mono small"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="cols">
+    <div class="stack">
+      <div class="card">
+        <h3>Capture buffer</h3>
+        <p class="muted small">How many seconds of full-resolution PCM the device holds when you press
+          <em>Analyze</em> on the scope. Longer means more history to inspect, but more RAM and a slower
+          freeze. Takes effect on the next Analyze.</p>
+        <div class="form">
+          <label id="buflenwrap" hidden><span class="fl">Analyze buffer</span>
+            <span class="ctl"><input id="buflen" type="number" min="0.5" step="0.5"> s
+              <span id="buflenmax" class="muted small"></span></span></label>
+        </div>
+        <p id="buflenna" class="muted small" hidden>This device's firmware doesn't support a configurable
+          capture buffer — reflash to enable it.</p>
+      </div>
+      <div class="card">
+        <h3>Boot defaults</h3>
+        <p class="muted small">
+          The root filesystem is read-only and settings live in RAM: the device always boots
+          into a known state. Save writes the current routing, generators and mapping to the
+          data partition so the next boot starts from them.
+        </p>
+        <div class="actions">
+          <button id="save" class="primary">Save as boot defaults</button>
+          <span id="cfgmsg" class="muted small"></span>
+        </div>
+      </div>
+    </div>
+
+    <div id="mapcard" class="card">
+      <h3>Channel map</h3>
+      <p class="muted small">
+        The Octo's TDM slots can rotate after an I2S sync error, so what the driver calls
+        channel 1 is not always physical input 1. Play <em>Identify</em> on an output and
+        listen, or watch the input meters, then remap here. Slots must stay distinct.
+      </p>
+      <div class="maps">
+        <div>
+          <h4>Inputs</h4>
+          <div id="imap"></div>
+        </div>
+        <div>
+          <h4>Outputs</h4>
+          <div id="omap"></div>
+        </div>
+      </div>
+      <div class="actions">
+        <button id="savemap" class="primary">Apply mapping</button>
+        <span id="mapmsg" class="muted small"></span>
+      </div>
+    </div>
   </div>
 </section>
 
 <section id="sys" class="panel">
-  <div class="card wide">
-    <h3>Engine</h3>
-    <table id="systable"></table>
+  <div class="cols top">
+    <div class="card">
+      <h3>Engine</h3>
+      <table id="systable"></table>
+    </div>
+    <div class="stack">
+      <div class="card">
+        <h3>Host</h3>
+        <div id="cores"></div>
+        <div id="mem"></div>
+      </div>
+      <div class="card">
+        <h3>Maintenance</h3>
+        <p class="muted small">Boot defaults, generators and the channel map are set in the
+          <a href="#" data-tab="config">Configuration</a> tab. Factory reset deletes the saved
+          settings so the next boot uses the image defaults.</p>
+        <div class="actions">
+          <button id="reset">Factory reset</button>
+          <button id="reboot" class="danger">Reboot</button>
+          <button id="shutdown" class="danger">Shut down</button>
+          <span id="sysmsg" class="muted small"></span>
+        </div>
+      </div>
+    </div>
   </div>
-  <div class="card wide">
+  <div class="card">
     <h3>Sound devices</h3>
     <p class="muted small">Every PCM device ALSA has, as <span class="mono">aplay -l</span> and
       <span class="mono">arecord -l</span> list them, found again every couple of seconds: a USB
       device plugged in now shows up here, and on the <a href="#" data-tab="out">Outputs</a> or
       <a href="#" data-tab="in">Inputs</a> tab.</p>
     <table id="devtable"></table>
-  </div>
-  <div class="card wide">
-    <h3>Maintenance</h3>
-    <p class="muted">Boot defaults, generators and the channel map are set in the
-      <a href="#" data-tab="config">Configuration</a> tab. Factory reset deletes the saved
-      settings so the next boot uses the image defaults.</p>
-    <button id="reset">Factory reset</button>
-    <button id="reboot" class="danger">Reboot</button>
-    <button id="shutdown" class="danger">Shut down</button>
-    <span id="sysmsg" class="muted"></span>
-  </div>
-  <div class="card wide">
-    <h3>Host</h3>
-    <div id="cores"></div>
-    <div id="mem"></div>
   </div>
 </section>
 
