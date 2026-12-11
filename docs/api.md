@@ -267,15 +267,17 @@ nor Bluetooth's or a plugin's (`hw_gain: null`).
   (bcm2835's +4 dB is digital and clips). `value` can lie outside when set elsewhere (alsamixer).
   `muted` — at the mute step or switched off.
 - PUT `hw_control` (a name from `controls`, or `null`/`""` for none) picks it; a pick alone writes
-  nothing. `hw_gain` (in `unit`) sets every channel of the control in use to the nearest step and
-  switches it on; the reply reads it back. 409 with no control in use.
-- On the appliance the pick and level are set again whenever the device is found (boot, replug);
-  under `--sim` or a desktop board they are only read, until a PUT, after which a replug restores
-  that level. A saved level is applied only to the control and unit it was read from. A save keeps
+  nothing. `hw_gain` (in `unit`, clamped to `min`…`max`) sets every channel of the control in use
+  (or of the one picked in the same body) to the nearest step and switches it on; the reply reads
+  it back. 409 with no control in use; a refused body changes neither the pick nor the level.
+- The pick is kept across unplugs and restarts everywhere. On the appliance the level is set again
+  whenever the device is found (boot, replug); under `--sim` or a desktop board it is only read,
+  until a PUT sets one, after which a replug restores that level. A saved level is applied only to the control and unit it was read from. A save keeps
   each device's pick and level (`sinks[id].hw_gain`, `input_hw_gain[id]`), by direction.
 - Changes made elsewhere (alsamixer) show in a `GET` within 2 s; the console takes them on its 5 s
   `/api/state` poll, which stops while the feed is paused. A playback control that plays the
-  device's input back (sidetone) is never touched, and is logged when on.
+  device's input back (sidetone) is never chosen by the daemon (only an operator's pick writes it),
+  and is logged when on.
 
 ### `GET /api/devices`
 Every ALSA PCM (`aplay -l`, `arecord -l`) and what the daemon does with it:

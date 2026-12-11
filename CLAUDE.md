@@ -65,7 +65,8 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
     and direction), defaulting by name only on a card with one PCM that way. Opened and refreshed
     by the scan, set from the web thread under its own mutex, never on the audio/DeviceInput/
     SinkOutput threads. Restores the saved level and switches on only when `!sim && !desktop`
-    (elsewhere only a PUT writes). `MixerBackend` lets `test_mixer`/`test_devices` fake the card.
+    (elsewhere only a PUT writes; a replug puts that back). `MixerBackend` lets `test_mixer`/
+    `test_devices` fake the card.
 - **Denoise**: the mains comb (`EngineCore::hum_filter`) on the live path, then mic-radio's spectral
   denoiser (`denoiser.cpp`, latency N = 42.7 ms, compensated) on the capture axis: ADC columns on
   the audio thread, read N ahead out of the capture delay line (delay ≥ N while any runs;

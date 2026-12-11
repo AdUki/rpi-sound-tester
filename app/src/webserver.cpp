@@ -308,7 +308,8 @@ bool hw_gain_request(const json& j, HwGainRequest* r, std::string* err) {
       return false;
     }
     r->has_value = true;
-    r->value = v.get<float>();
+    // Clamped to the control's range later; bounded here so the conversion to float is defined.
+    r->value = static_cast<float>(std::clamp(v.get<double>(), -1e6, 1e6));
   }
   return true;
 }
@@ -1258,6 +1259,8 @@ void WebServer::install_routes() {
       std::string sync_err;
       if (j.contains("sync_delay_ms") && !sync_delay_from(j, &sync_ms, &sync_err))
         return send_error(res, 400, sync_err);
+      if (j.contains("enabled") && !j["enabled"].is_boolean())
+        return send_error(res, 400, "enabled must be true or false");
       // The one step that can still fail goes first, so a refused volume changes nothing else.
       if (hw_keys && !set_hw()) return;
       if (j.contains("sync_delay_ms")) d_.devices.set_sink_sync_delay(dev.id, sync_ms);
