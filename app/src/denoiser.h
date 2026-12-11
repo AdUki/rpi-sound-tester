@@ -53,8 +53,10 @@ struct DenoisePlan {
 // One channel. Never allocates after construction: every buffer is sized for the plan up front.
 class Denoiser {
  public:
-  // `phase` in [0, hop): where in the hop this one's frames fall, so the columns of one block do
-  // not all run a frame on the same block.
+  // `phase` in [0, hop): where in the hop of the stream (prime()'s `at`) this one's frames fall, so
+  // columns switched on at any time do not all run a frame on the same block. Only a hop longer
+  // than a period has blocks without one: at hop == period (the Pi's 96 kHz / 1024) every block
+  // runs a frame on every running column whatever its phase.
   explicit Denoiser(std::shared_ptr<const DenoisePlan> plan, unsigned phase = 0);
 
   unsigned latency() const { return n_; }
@@ -67,8 +69,9 @@ class Denoiser {
 
   // Idle, with no history: frame, OLA and estimate gone.
   void reset();
-  // reset(), then the newest `frames` (<= latency()) inputs as its history.
-  void prime(const float* in, size_t frames);
+  // reset(), then the newest `frames` (<= latency()) inputs as its history. `at`: the stream index
+  // of the next input, which sets where its frames fall.
+  void prime(const float* in, size_t frames, uint64_t at = 0);
   // `frames` samples in, as many out (latency() late), each at its stride. `packed` is the
   // column's InputControl::denoise, loaded once by the caller: Off releases (a fade, then idle),
   // anything else runs at that level, fading in from idle.

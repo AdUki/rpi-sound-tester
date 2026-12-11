@@ -479,7 +479,7 @@ void EngineCore::denoise_adc(size_t frames, const uint8_t* dz, float* ring_out) 
     if (dn.idle()) {
       // Switched on: its history is the L frames before its first input, out of the line.
       for (size_t j = 0; j < L; ++j) dn_prime_[j] = slot(base - d + j, c);
-      dn.prime(dn_prime_.data(), L);
+      dn.prime(dn_prime_.data(), L, base);
     } else if (dn_due_[c] != 1.0f) {
       // A level step's audio reaches its input in this block (take_adc_steps). A fresh one has
       // no estimate to move yet.

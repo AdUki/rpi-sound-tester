@@ -163,7 +163,7 @@ class EngineCore {
   unsigned hum_max_ = 0;
 
   // The spectral stage of the ADC columns (denoise_adc), one per local column, each with its own
-  // frame phase within the hop.
+  // frame phase within the hop of the delay line's position.
   std::vector<Denoiser> adc_dn_;
   std::vector<float> dn_in_, dn_prime_;
   std::array<float, kMaxInputs> dn_gain_{};  // the last nonzero gain each column had

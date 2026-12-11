@@ -116,8 +116,9 @@ void Denoiser::reset() {
   asleep_ = false;
 }
 
-void Denoiser::prime(const float* in, size_t frames) {
+void Denoiser::prime(const float* in, size_t frames, uint64_t at) {
   reset();
+  fill_ = static_cast<unsigned>((at + phase_) % hop_);
   frames = std::min<size_t>(frames, n_);
   zero_run_ = n_ - static_cast<unsigned>(frames);
   clean_ = 0;
@@ -146,9 +147,9 @@ void Denoiser::start() {
   wet_ = 0.0f;
   hold_ = n_;  // the overlap-add is whole once a frame's length has gone through it
   fresh_estimate();
-  fill_ = phase_;
-  // The frame being gathered starts with the newest history in it, so the first one is whole.
-  const unsigned have = n_ - hop_ + phase_;
+  // fill_ is where reset() or prime() put it (or a release left it). The frame being gathered
+  // starts with the newest history in it, so the first one is whole.
+  const unsigned have = n_ - hop_ + fill_;
   history(tbuf_.data());
   std::memcpy(frame_in_.data(), tbuf_.data() + (n_ - have), have * sizeof(float));
   std::fill(frame_in_.begin() + have, frame_in_.end(), 0.0f);
