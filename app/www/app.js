@@ -890,6 +890,7 @@ function buildInputs() {
   const hasMute = !!(state.limits && state.limits.input_mute);
   const hasDenoise = !!(state.limits && state.limits.input_denoise);
   const canForget = !!(state.limits && state.limits.net_forget);
+  const hasHw = !!(state.limits && state.limits.hw_gain);
 
   // Rendered for every ring channel, then shown or hidden by applyNetAvailability(); an unused
   // network channel is present in the DOM but out of sight. Network channels render into their
@@ -926,7 +927,8 @@ function buildInputs() {
         <span id="tone${i.ch}" class="mono">      — Hz</span>
         <span id="thd${i.ch}" class="mono rt">THD+N      —%</span>
       </div>
-      ${hasGain ? `<label>Gain <input type="range" id="igain${i.ch}"
+      ${hasGain ? `${hasHw && srcOf(i.ch) ? `<label title="${esc(DIGITAL_GAIN_HELP)}">Digital gain`
+        : '<label>Gain'} <input type="range" id="igain${i.ch}"
              min="${i.gain_min_db !== undefined ? i.gain_min_db : gainMinDb}"
              max="${i.gain_max_db !== undefined ? i.gain_max_db : gainMaxDb}" step="0.5">
         <span id="igainv${i.ch}" class="mono val"></span>
@@ -950,7 +952,8 @@ function buildInputs() {
       <h2 title="${esc(s.id)}">${esc(s.label)} inputs
         <label class="allbox" title="Enable or disable every input of this device"><input
           type="checkbox" id="devin${s.first}all"> all</label>
-        ${syncBox('devsync' + s.first, s)}</h2>
+        ${syncBox('devsync' + s.first, s)}${hasHw
+          ? hwBox('devhw' + s.first, 'device gain') : ''}</h2>
       <div id="devin${s.first}" class="grid devins">
         ${state.inputs.filter(i => srcOf(i.ch) === s).map(card).join('')}
       </div>
@@ -1006,6 +1009,17 @@ function buildInputs() {
     const i = (state.sources || []).findIndex(x => x.id === r.id);
     if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
   }));
+  if (hasHw) srcs.forEach(s => {
+    const p = 'devhw' + s.first;
+    wireHwGain(p, '/sources/' + encodeURIComponent(s.id),
+      () => ((state.sources || []).find(x => x.id === s.id) || {}).hw_gain, HW_GAIN_HELP.capture,
+      r => {
+        const i = (state.sources || []).findIndex(x => x.id === r.id);
+        if (i >= 0) state.sources[i] = Object.assign({}, state.sources[i], r);
+        applyHwGain(p, r.hw_gain, HW_GAIN_HELP.capture);
+      });
+    applyHwGain(p, s.hw_gain, HW_GAIN_HELP.capture);
+  });
 }
 
 // `mixer off` on the sender: the device plays that stream exactly as it arrived, so the gain and
@@ -1206,6 +1220,7 @@ function applyStructure(s2) {
     refreshOutputSourceOptions();
     scopeDirty = true;
   }
+  syncSourceHwGains();
 }
 
 // A device's sync delay box: latency it adds that its driver does not report, in ms, on top of
@@ -1231,15 +1246,107 @@ function wireSyncBox(el, path, done) {
   };
 }
 
+// A device's own volume (hw_gain): the ALSA control on its card that sets how loud it captures or
+// plays, picked from the card's controls (each driver names them its own way), and its level. In
+// the device's section heading, next to the sync delay. Names come from the driver: escaped in
+// markup, set as properties elsewhere.
+const HW_GAIN_HELP = {
+  capture: c => `The device's own gain: ALSA control '${c}', ahead of its ADC. Raise this, not ` +
+    `Digital gain, to lift a quiet microphone above the device's own noise: Digital gain scales ` +
+    `what the ADC captured, noise included. Set again whenever the device is plugged in; Save as ` +
+    `boot defaults keeps it. alsamixer moves it too.`,
+  playback: c => `The device's own volume: ALSA control '${c}', after every channel's Gain, at ` +
+    `most 0 dB. Set again whenever the device is plugged in; Save as boot defaults keeps it.`,
+};
+const HW_PICK_HELP = "Which of the card's ALSA controls is this device's own level (each " +
+  'driver names them its own way); none leaves the device alone.';
+const DIGITAL_GAIN_HELP = "The tester's gain on this input, applied to what the device captured " +
+  '(its noise too). Raise the device gain in the heading first, where the device has one.';
+const hwBox = (p, what) => `<span class="allbox hwbox" id="${p}wrap" hidden>${what}
+  <select id="${p}ctl"></select>
+  <input type="range" id="${p}" hidden>
+  <span id="${p}v" class="mono val" hidden></span><span id="${p}u" hidden></span>
+  <span id="${p}mute" class="pill warn" hidden
+    title="Switched off in ALSA (alsamixer?): moving the slider switches it back on">muted</span>
+  </span>`;
+const hwGainText = (g, v) =>
+  g && g.unit === '%' ? String(Math.round(v)) : (v > 0 ? '+' : '') + v.toFixed(1);
+const hwBusy = {}, hwHeld = {};   // by prefix: a PUT in flight; a pointer holding the slider
+for (const ev of ['pointerup', 'pointercancel'])
+  addEventListener(ev, () => { for (const k in hwHeld) hwHeld[k] = false; }, true);
+function applyHwGain(p, g, help) {
+  const wrap = $(p + 'wrap'), el = $(p), sel = $(p + 'ctl');
+  if (!wrap || !el || !sel) return;
+  // No card of its own (Bluetooth, a plugin), or a card with no volume this way: nothing to pick.
+  const show = !!(g && g.controls && g.controls.length);
+  setAttr(wrap, 'hidden', !show);
+  if (!show) return;
+  if (document.activeElement !== sel) {
+    setOptions(sel, '<option value="">none</option>' +
+      g.controls.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join(''));
+    setAttr(sel, 'value', g.control || '');
+  }
+  const on = g.control != null;
+  setAttr(sel, 'title', on ? help(g.control) : (g.why ? g.why + '. ' : '') + HW_PICK_HELP);
+  for (const id of ['', 'v', 'u']) setAttr($(p + id), 'hidden', !on);
+  setAttr($(p + 'mute'), 'hidden', !on || !g.muted);
+  if (!on) return;
+  setAttr(el, 'title', help(g.control));
+  const step = g.unit === '%' ? 1 : 0.5;
+  // A range's values are min + k*step: from bcm2835's -102.38, 0 dB would be out of reach.
+  setAttr(el, 'step', String(step));
+  setAttr(el, 'min', String(Math.floor(g.min / step) * step));
+  setAttr(el, 'max', String(Math.ceil(g.max / step) * step));
+  if (!hwBusy[p] && !hwHeld[p]) {
+    setAttr(el, 'value', String(g.value));
+    setText($(p + 'v'), hwGainText(g, g.value));
+  }
+  setText($(p + 'u'), g.unit === '%' ? '%' : ' dB');
+}
+// The picker applies at once; the slider keeps one PUT in flight, the latest value winning.
+// gainOf() looks the device up afresh each time.
+function wireHwGain(p, path, gainOf, help, done) {
+  const el = $(p), sel = $(p + 'ctl');
+  if (!el || !sel) return;
+  sel.onchange = () => put(path, {hw_control: sel.value || null})
+    .then(r => { sel.blur(); done(r); })
+    .catch(err => { toast(err.message); sel.blur(); applyHwGain(p, gainOf(), help); });
+  let next = null;
+  const send = v => {
+    hwBusy[p] = true;
+    put(path, {hw_gain: v})
+      // Only the last reply is shown: the label does not flicker back mid-drag.
+      .then(r => { if (next === null) { hwBusy[p] = false; done(r); } })
+      .catch(err => { toast(err.message); pollState(); })
+      .finally(() => {
+        hwBusy[p] = false;
+        if (next !== null) { const n = next; next = null; send(n); }
+      });
+  };
+  el.onpointerdown = () => { hwHeld[p] = true; };
+  el.oninput = () => {
+    const v = parseFloat(el.value);
+    setText($(p + 'v'), hwGainText(gainOf(), v));
+    if (hwBusy[p]) next = v; else send(v);
+  };
+  el.onchange = () => { hwHeld[p] = false; if (!hwBusy[p]) applyHwGain(p, gainOf(), help); };
+}
+function syncSourceHwGains() {
+  presentOnly(state.sources).forEach(s =>
+    applyHwGain('devhw' + s.first, s.hw_gain, HW_GAIN_HELP.capture));
+}
+
 function buildSinks() {
   const list = presentOnly(state.sinks);
+  const hasHw = !!(state.limits && state.limits.hw_gain);
   sinks = list.map(sinkDesc);
   $('sinks').innerHTML = sinks.map(k => `
     <div id="${k.k}sec">
       <h2 title="${esc(k.id)}">${k.title} outputs
         <label class="allbox" title="Mute or unmute every channel of this output"><input
           type="checkbox" id="${k.k}outsall"> mute all</label>
-        ${syncBox(k.k + 'sync', list.find(h => h.id === k.id))}</h2>
+        ${syncBox(k.k + 'sync', list.find(h => h.id === k.id))}${hasHw
+          ? hwBox(k.k + 'hw', 'device volume') : ''}</h2>
       <div class="socbar">
         <label class="socon"><input type="checkbox" id="${k.k}on"> On</label>
         <span id="${k.k}state" class="pill">off</span>
@@ -1296,6 +1403,9 @@ function buildSink(sink) {
     .catch(err => { toast(err.message); syncSinkPickers(sink, sinkState[sink.k]); });
   el('rate').onchange = e => apply({sample_rate: parseInt(e.target.value, 10)});
   wireSyncBox(el('sync'), sink.path, r => applySink(sink, r));
+  wireHwGain(sink.k + 'hw', sink.path, () => (sinkState[sink.k] || {}).hw_gain,
+    HW_GAIN_HELP.playback, r => applySink(sink, r));
+  applyHwGain(sink.k + 'hw', h.hw_gain, HW_GAIN_HELP.playback);
   el('layout').onchange = e => {
     const body = {layout: e.target.value};
     // Surround above 48 kHz is refused, so bring the rate down with it in the same request.
@@ -1348,6 +1458,7 @@ function applySink(sink, h) {
     sync.value = sync.defaultValue = String(h.sync_delay_ms);
     sync.parentNode.title = syncTitle(h);
   }
+  applyHwGain(sink.k + 'hw', h.hw_gain, HW_GAIN_HELP.playback);
   if (h.layout !== had || h.outputs.length !== hadN) buildSinkCards(sink, h);
   else syncSinkCards(sink, h);
   syncSinkPickers(sink, h);
