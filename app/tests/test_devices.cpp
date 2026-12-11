@@ -19,6 +19,13 @@ using namespace st::test;
 
 namespace {
 
+HwGainRequest r15() {
+  HwGainRequest r;
+  r.has_value = true;
+  r.value = 15.0f;
+  return r;
+}
+
 void test_one_device_both_directions() {
   ChannelLayout lay;
   lay.device = 2;
@@ -86,6 +93,17 @@ void test_one_device_both_directions() {
   if (sink_cfg.count("Fake,0") && sink_cfg.at("Fake,0").hw_gain)
     CHECK(*sink_cfg.at("Fake,0").hw_gain == (HwGainLevel{"Speaker", "dB", -20.0f}));
   CHECK(sink_cfg.count("null") && !sink_cfg.at("null").hw_gain.has_value());
+
+  // Moved down elsewhere (alsamixer) to 10 dB: the denoiser has followed that on its own by the
+  // time anyone sees it, so only the PUT's own 10 -> 15 dB reaches it.
+  FakeDir& mic = w.cards["Fake"].find("Mic", 0)->cap;
+  mic.raw = 2560;
+  CHECK(d.set_input_hw_gain("Fake,0", r15(), &err) == Devices::HwSet::Ok);
+  CHECK_NEAR(ctl.inputs[col].level_step_db.load(), 13.0, 0.01);
+  // Up elsewhere to 20 dB, then back to 15: the swell it has not followed yet, and the PUT's step.
+  mic.raw = 5120;
+  CHECK(d.set_input_hw_gain("Fake,0", r15(), &err) == Devices::HwSet::Ok);
+  CHECK_NEAR(ctl.inputs[col].level_step_db.load(), 13.0, 0.01);
   d.stop();
   CHECK(!d.sink_hw_gain(static_cast<unsigned>(slot)).available);
 }

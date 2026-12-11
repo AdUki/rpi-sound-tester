@@ -350,21 +350,19 @@ void Devices::scan() {
       if (used_[s] && sink_hw_[s]) hw_jobs.push_back({sink_hw_[s].get(), bound_[s].present, 0, 0});
   }
   for (const HwJob& j : hw_jobs) {
-    // A capture volume moved elsewhere (alsamixer) steps the input's level like a PUT does.
-    const HwGainInfo before = j.columns ? j.hw->info() : HwGainInfo{};
-    j.hw->service(j.present);
-    if (j.columns) note_level_step(before, j.hw->info(), j.first, j.columns);
+    HwGainMove moved;
+    j.hw->service(j.present, &moved);
+    if (j.columns) note_level_step(moved, j.first, j.columns);
   }
 }
 
-void Devices::note_level_step(const HwGainInfo& before, const HwGainInfo& after, unsigned first,
-                              unsigned columns) {
+void Devices::note_level_step(const HwGainMove& moved, unsigned first, unsigned columns) {
   // Only a dB control says how far the level moved; a percent one, a new pick or a (un)mute leaves
-  // the denoiser to find the new noise floor on its own (~2 s).
-  if (!before.available || !after.available || before.control != after.control ||
-      before.unit != "dB" || after.unit != "dB" || before.muted || after.muted)
-    return;
-  const float db = after.value - before.value;
+  // the denoiser to find the new noise floor on its own (~2 s). A step made elsewhere (alsamixer)
+  // is seen up to a scan late: going down, the estimate has already followed the quieter noise by
+  // then, and stepping it again would put it under the floor and let the noise through for ~2 s;
+  // going up, a late step only cuts the swell short.
+  const float db = moved.own_db + std::max(moved.outside_db, 0.0f);
   if (std::fabs(db) < 0.01f) return;
   for (unsigned c = first; c < first + columns && c < kMaxInputs; ++c)
     add_level_step_db(ctl_.inputs[c], db);
@@ -491,13 +489,14 @@ HwGain* Devices::sink_hw_locked(const std::string& id, bool* found) const {
   return nullptr;
 }
 
-Devices::HwSet Devices::hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err) {
+Devices::HwSet Devices::hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err,
+                               HwGainMove* moved) {
   if (!found) return HwSet::NoDevice;
   if (!hw) {
     *err = "not an ALSA hardware device";
     return HwSet::Unavailable;
   }
-  switch (hw->apply(r, err)) {
+  switch (hw->apply(r, err, moved)) {
     case HwGain::Set::Ok: return HwSet::Ok;
     case HwGain::Set::Unavailable: return HwSet::Unavailable;
     case HwGain::Set::NoControl: return HwSet::NoControl;
@@ -520,9 +519,9 @@ Devices::HwSet Devices::set_input_hw_gain(const std::string& id, const HwGainReq
         columns = in.in->channels();
       }
   }
-  const HwGainInfo before = hw ? hw->info() : HwGainInfo{};
-  const HwSet set = hw_set(hw, found, r, err);
-  if (set == HwSet::Ok) note_level_step(before, hw->info(), first, columns);
+  HwGainMove moved;
+  const HwSet set = hw_set(hw, found, r, err, &moved);
+  note_level_step(moved, first, columns);
   return set;
 }
 

@@ -646,8 +646,23 @@ void HwGain::close_locked(const std::string& why) {
   publish_locked();
 }
 
-void HwGain::service(bool present) {
+float hw_gain_step_db(const HwGainInfo& before, const HwGainInfo& after) {
+  if (!before.available || !after.available || before.control != after.control ||
+      before.unit != "dB" || after.unit != "dB" || before.muted || after.muted)
+    return 0.0f;
+  return after.value - before.value;
+}
+
+// Every change to info_ is made under op_m_, so what one call reads before and after is its own:
+// a scan and a PUT never both count the same step.
+void HwGain::service(bool present, HwGainMove* moved) {
   std::lock_guard<std::mutex> lk(op_m_);
+  const HwGainInfo before = info();
+  service_locked(present);
+  if (moved) moved->outside_db = hw_gain_step_db(before, info());
+}
+
+void HwGain::service_locked(bool present) {
   if (!present) {
     if (open_ || why_ != "unplugged") close_locked("unplugged");
     logged_why_.clear();
@@ -673,8 +688,21 @@ void HwGain::service(bool present) {
   }
 }
 
-HwGain::Set HwGain::apply(const HwGainRequest& r, std::string* err) {
+HwGain::Set HwGain::apply(const HwGainRequest& r, std::string* err, HwGainMove* moved) {
   std::lock_guard<std::mutex> lk(op_m_);
+  const HwGainInfo before = info();
+  std::optional<HwGainInfo> seen;
+  const Set set = apply_locked(r, err, &seen);
+  if (moved) {
+    const HwGainInfo& from = seen ? *seen : before;
+    moved->outside_db = hw_gain_step_db(before, from);
+    moved->own_db = hw_gain_step_db(from, info());
+  }
+  return set;
+}
+
+HwGain::Set HwGain::apply_locked(const HwGainRequest& r, std::string* err,
+                                 std::optional<HwGainInfo>* seen) {
   if (!open_) {
     *err = why_;
     return Set::Unavailable;
@@ -693,6 +721,19 @@ HwGain::Set HwGain::apply(const HwGainRequest& r, std::string* err) {
   if (r.has_value && (r.has_control ? i < 0 : sel_ < 0)) {
     *err = r.has_control || why_.empty() ? std::string("no control picked") : why_;
     return Set::Unavailable;
+  }
+  if (r.has_value && sel_ >= 0) {
+    // Where the control is now, alsamixer's last move included: the request's step is from here.
+    int e = be_->events();
+    if (e >= 0) e = read_locked();
+    if (e < 0) {
+      *err = e == -ENODEV ? std::string("its control was removed or the card is gone")
+                          : "reading it failed: " + err_text(e);
+      close_locked(*err);
+      LOG_INFO("{}: device gain closed: {}", who_, why_);
+      return Set::Failed;
+    }
+    *seen = info();
   }
   if (r.has_control) {
     const int was = sel_;

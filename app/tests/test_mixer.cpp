@@ -481,6 +481,42 @@ void test_percent_control() {
   CHECK(out->level() == (HwGainLevel{"Speaker", "%", 50.0f}));
 }
 
+// Each level step is counted once, by the call that read it, and one made elsewhere is kept apart
+// from a request's own.
+void test_level_moves() {
+  Rig r;
+  r.w.cards["Device"] = cmedia();
+  auto in = r.make("Device", MixerDir::Capture, false);
+  in->service(true);
+  std::string err;
+  HwGainMove m;
+  CHECK(in->apply(value(12.0f), &err, &m) == HwGain::Set::Ok);
+  CHECK_NEAR(m.own_db, 0.0, 1e-6);  // switched on: no step from mute
+  m = {};
+  CHECK(in->apply(value(20.0f), &err, &m) == HwGain::Set::Ok);
+  CHECK_NEAR(m.own_db, 8.0, 0.01);
+  CHECK_NEAR(m.outside_db, 0.0, 1e-6);
+  m = {};
+  in->service(true, &m);
+  CHECK_NEAR(m.outside_db, 0.0, 1e-6);  // the PUT's step is not seen again
+  r.cap("Device", "Mic").raw = 2560;    // alsamixer: 10 dB
+  in->service(true, &m);
+  CHECK_NEAR(m.outside_db, -10.0, 0.01);
+  m = {};
+  in->service(true, &m);
+  CHECK_NEAR(m.outside_db, 0.0, 1e-6);
+  // Moved elsewhere to 20 dB, then a PUT for 15 before a scan saw it.
+  r.cap("Device", "Mic").raw = 5120;
+  CHECK(in->apply(value(15.0f), &err, &m) == HwGain::Set::Ok);
+  CHECK_NEAR(m.outside_db, 10.0, 0.01);
+  CHECK_NEAR(m.own_db, -5.0, 0.01);
+  // A pick alone is no step.
+  m = {};
+  CHECK(in->apply(control("Mic"), &err, &m) == HwGain::Set::Ok);
+  CHECK_NEAR(m.own_db, 0.0, 1e-6);
+  CHECK_NEAR(m.outside_db, 0.0, 1e-6);
+}
+
 // A percent control whose bottom step is mute never sets it, and reads it as muted.
 void test_percent_above_mute() {
   Rig r;
@@ -522,6 +558,7 @@ int main() {
   test_saved_level_must_match();
   test_nearest_step();
   test_percent_control();
+  test_level_moves();
   test_percent_above_mute();
   test_refused_request_changes_nothing();
   test_replug_restores_only_what_was_set();

@@ -67,6 +67,18 @@ struct HwGainInfo {
   std::string why;     // why there is no control in use
 };
 
+// How far a dB control moved the level between two reports, for an input's Denoise
+// (InputControl::level_step_db): 0 where that cannot be told (a percent control, another pick, a
+// (un)mute, nothing open).
+float hw_gain_step_db(const HwGainInfo& before, const HwGainInfo& after);
+
+// The level steps one service() or apply() saw. Each change is read, and so counted, by exactly one
+// call: the one holding the card when it was read.
+struct HwGainMove {
+  float outside_db = 0.0f;  // made elsewhere (alsamixer), seen only now
+  float own_db = 0.0f;      // the request's own
+};
+
 // What a PUT asks: pick a control ("" for none), set its level, or both, in that order.
 struct HwGainRequest {
   bool has_control = false;
@@ -125,12 +137,14 @@ class HwGain {
   HwGain& operator=(const HwGain&) = delete;
 
   // One scan's worth: opens the card when it is present, follows changes made elsewhere
-  // (alsamixer), closes it when it is gone or fails.
-  void service(bool present);
+  // (alsamixer), closes it when it is gone or fails. `moved`: the step made elsewhere.
+  void service(bool present, HwGainMove* moved = nullptr);
   enum class Set { Ok, Unavailable, NoControl, Failed };
   // Unavailable: the card's controls are not open, or no control is picked for a level. NoControl:
   // the card has no such control. Failed: ALSA refused, and the card is closed until the next scan.
-  Set apply(const HwGainRequest& r, std::string* err);
+  // A level is set from the control as it is read just before, so `moved` keeps a step made
+  // elsewhere since the last scan apart from the request's own.
+  Set apply(const HwGainRequest& r, std::string* err, HwGainMove* moved = nullptr);
   void close();
   HwGainInfo info() const;
   // The pick and level a save keeps: the operator's, or what was read. Kept across a close.
@@ -138,6 +152,9 @@ class HwGain {
 
  private:
   enum class Open { Ok, Retry };
+  void service_locked(bool present);
+  // `seen`: the control as read before a level is written, where it was.
+  Set apply_locked(const HwGainRequest& r, std::string* err, std::optional<HwGainInfo>* seen);
   Open open_locked();
   // Selects elems_[i] (-1: none). False when its range is of no use.
   bool select_locked(int i);

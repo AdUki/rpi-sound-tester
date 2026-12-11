@@ -159,8 +159,7 @@ class Devices {
   };
   // A capture volume that moved by a known dB tells each of the input's columns
   // (InputControl::level_step_db), so its Denoise keeps its noise estimate.
-  void note_level_step(const HwGainInfo& before, const HwGainInfo& after, unsigned first,
-                       unsigned columns);
+  void note_level_step(const HwGainMove& moved, unsigned first, unsigned columns);
 
   struct Input {
     std::string id, label;
@@ -216,7 +215,8 @@ class Devices {
   // A HwGain for the card of `alsa`, or nullptr for a name that is no card's.
   std::unique_ptr<HwGain> make_hw_gain(const std::string& who, const std::string& alsa,
                                        MixerDir dir, std::optional<HwGainLevel> saved) const;
-  static HwSet hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err);
+  static HwSet hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err,
+                      HwGainMove* moved = nullptr);
   // board.json's calibration plus the operator's, as engine frames. m_ held.
   int32_t sync_frames_locked(float builtin_ms, float ms) const;
 
