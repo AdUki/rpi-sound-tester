@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,17 @@ struct OutputConfig {
   bool mute = false;
 };
 
+// A device's own ALSA volume as a save keeps it (see HwGain): the control the operator picked or
+// the daemon chose, its unit and its level. The control is named so that a different device that
+// turns up under the same id is not set from it. An empty control is the operator's "none": the
+// device's volume is left alone, and unit and value mean nothing.
+struct HwGainLevel {
+  std::string control;  // "Mic", "Speaker", "Capture,1"; "" for none
+  std::string unit;     // "dB" | "%"
+  float value = 0.0f;
+};
+bool operator==(const HwGainLevel& a, const HwGainLevel& b);
+
 // A sink: one playback device other than the engine card, by its device id in Config::sinks.
 // `sample_rate` is the rate its PCM is opened at (never "rate": older images patched every "rate"
 // key in config.json) and 0, like an empty `layout`, means the device's default. `outputs` and
@@ -43,6 +55,8 @@ struct SinkConfig {
   float sync_delay_ms = 0.0f;
   std::array<OutputConfig, kMaxSinkWidth> outputs{};
   std::array<std::string, kMaxSinkWidth> names{};
+  // The device's own playback volume, once it has one: see HwGainLevel.
+  std::optional<HwGainLevel> hw_gain;
 };
 
 // Bluetooth. The adapter's settings belong to the Bluetooth manager rather than to Control, since
@@ -112,6 +126,8 @@ struct Config {
   // its driver does not report, on top of board.json's (DeviceHint::input_delay_ms). Its audio is
   // placed that much earlier on the capture axis.
   std::map<std::string, float> input_sync_ms;
+  // Each capture device's own capture volume, by device id: see HwGainLevel.
+  std::map<std::string, HwGainLevel> input_hw_gain;
 
   BtConfig bluetooth;
 

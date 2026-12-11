@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -56,6 +57,30 @@ OutputConfig output_from_json(const json& o) {
   return c;
 }
 
+json level_to_json(const HwGainLevel& l) {
+  if (l.control.empty()) return {{"control", ""}};
+  return {{"control", l.control}, {"unit", l.unit}, {"value", l.value}};
+}
+
+// False, and `out` untouched, for anything but a control with a known unit and a finite level, or
+// the operator's "none": a bad entry is skipped, never the whole file.
+bool level_from_json(const json& j, HwGainLevel* out) {
+  if (!j.is_object() || !j.contains("control") || !j["control"].is_string()) return false;
+  HwGainLevel l;
+  l.control = j["control"].get<std::string>();
+  if (!l.control.empty()) {
+    if (!j.contains("unit") || !j["unit"].is_string() || !j.contains("value") ||
+        !j["value"].is_number())
+      return false;
+    l.unit = j["unit"].get<std::string>();
+    const double v = j["value"].get<double>();
+    if ((l.unit != "dB" && l.unit != "%") || !std::isfinite(v)) return false;
+    l.value = static_cast<float>(v);
+  }
+  *out = l;
+  return true;
+}
+
 json sink_to_json(const SinkConfig& c) {
   json outs = json::array();
   for (const auto& o : c.outputs) outs.push_back(output_to_json(o));
@@ -66,6 +91,7 @@ json sink_to_json(const SinkConfig& c) {
          {"names", c.names}};
   // Only once calibrated, so a file from before calibration existed is written back as it was.
   if (c.sync_delay_ms != 0.0f) j["sync_delay_ms"] = c.sync_delay_ms;
+  if (c.hw_gain) j["hw_gain"] = level_to_json(*c.hw_gain);
   return j;
 }
 
@@ -74,6 +100,7 @@ void sink_from_json(const json& j, SinkConfig* c) {
   c->sample_rate = j.value("sample_rate", c->sample_rate);
   c->layout = j.value("layout", c->layout);
   c->sync_delay_ms = j.value("sync_delay_ms", c->sync_delay_ms);
+  if (HwGainLevel l; j.contains("hw_gain") && level_from_json(j["hw_gain"], &l)) c->hw_gain = l;
   if (j.contains("outputs")) {
     const auto& arr = j.at("outputs");
     for (size_t i = 0; i < arr.size() && i < c->outputs.size(); ++i)
@@ -86,6 +113,10 @@ void sink_from_json(const json& j, SinkConfig* c) {
 }
 
 }  // namespace
+
+bool operator==(const HwGainLevel& a, const HwGainLevel& b) {
+  return a.control == b.control && a.unit == b.unit && a.value == b.value;
+}
 
 void apply_output(const OutputConfig& o, OutputControl& oc) {
   SourceType type = SourceType::Silence;
@@ -161,6 +192,11 @@ std::string Config::to_json() const {
   j["sinks"] = json::object();
   for (const auto& [id, sc] : sinks) j["sinks"][id] = sink_to_json(sc);
   if (!input_sync_ms.empty()) j["input_sync_ms"] = input_sync_ms;
+  if (!input_hw_gain.empty()) {
+    json g = json::object();
+    for (const auto& [id, l] : input_hw_gain) g[id] = level_to_json(l);
+    j["input_hw_gain"] = g;
+  }
   j["bluetooth"] = {{"enabled", bluetooth.enabled},
                     {"name", bluetooth.name},
                     {"pairable", bluetooth.pairable},
@@ -242,6 +278,10 @@ bool Config::from_json(const std::string& text, Config* out, std::string* err) {
     }
     if (j.contains("input_sync_ms"))
       c.input_sync_ms = j.at("input_sync_ms").get<std::map<std::string, float>>();
+    if (j.contains("input_hw_gain") && j["input_hw_gain"].is_object()) {
+      for (const auto& [id, lj] : j["input_hw_gain"].items())
+        if (HwGainLevel l; level_from_json(lj, &l)) c.input_hw_gain[id] = l;
+    }
     // Before sinks were found at runtime, the Pi's two had keys of their own and named their
     // device. Read into the sink of that device, unless the file also has it under "sinks".
     for (const char* key : {"hdmi", "lineout"}) {

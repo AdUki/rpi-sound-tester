@@ -276,7 +276,10 @@ void test_sink_round_trip() {
   hdmi.outputs[1].mute = true;
   hdmi.names[1] = "tv right";
   hdmi.sync_delay_ms = 12.5f;
+  hdmi.hw_gain = HwGainLevel{"HDMI", "dB", -6.5f};
   a.input_sync_ms["Device,0"] = -3.25f;
+  a.input_hw_gain["Device,0"] = HwGainLevel{"Mic", "dB", 12.0f};
+  a.input_hw_gain["PCH,0"] = HwGainLevel{};  // the operator's "none"
   SinkConfig& usb = a.sinks["Device,0"];
   usb.outputs[0].source_type = "gen";
   usb.outputs[0].source_index = "music";
@@ -305,11 +308,53 @@ void test_sink_round_trip() {
   CHECK_EQ(u.outputs[0].source_index, std::string("music"));
   CHECK_EQ(u.outputs[0].gain_db, -3.0f);
   CHECK_EQ(u.sync_delay_ms, 0.0f);  // none saved: uncalibrated
+  // A device's own volumes, by direction: the sink's and the capture device's of one id apart.
+  CHECK(h.hw_gain.has_value());
+  if (h.hw_gain) CHECK(*h.hw_gain == (HwGainLevel{"HDMI", "dB", -6.5f}));
+  CHECK(!u.hw_gain.has_value());
+  CHECK_EQ(b.input_hw_gain.size(), 2u);
+  CHECK(b.input_hw_gain["Device,0"] == (HwGainLevel{"Mic", "dB", 12.0f}));
+  CHECK(b.input_hw_gain["PCH,0"] == HwGainLevel{});
+  CHECK(a.to_json().find("\"input_hw_gain\"") != std::string::npos);
 
   // No sinks is none; the factory file ships none.
   Config c;
   CHECK(Config::from_json("{}", &c, &err));
   CHECK(c.sinks.empty());
+  CHECK(c.input_hw_gain.empty());
+  // Nothing set, nothing written: a file from before device volumes existed is saved as it was.
+  const std::string plain = Config{}.to_json();
+  CHECK(plain.find("hw_gain") == std::string::npos);
+}
+
+// A bad device volume is skipped, never the file: it holds everything else too.
+void test_bad_hw_gain_entries_are_skipped() {
+  const std::string text = R"({
+    "input_hw_gain": {
+      "A,0": {"control": "Mic", "unit": "dB", "value": 3},
+      "B,0": {"control": "Mic", "unit": "furlongs", "value": 3},
+      "C,0": {"control": "Mic", "unit": "dB", "value": "loud"},
+      "D,0": "Mic",
+      "E,0": {"control": "Mic", "unit": "%"},
+      "F,0": {"control": ""},
+      "G,0": {"control": 7, "unit": "dB", "value": 1}
+    },
+    "sinks": {
+      "S,0": {"enabled": true, "hw_gain": {"control": "Speaker", "unit": "%", "value": 40}},
+      "T,0": {"enabled": true, "hw_gain": [1, 2]}
+    }
+  })";
+  Config c;
+  std::string err;
+  CHECK(Config::from_json(text, &c, &err));
+  CHECK_EQ(c.input_hw_gain.size(), 2u);
+  CHECK(c.input_hw_gain["A,0"] == (HwGainLevel{"Mic", "dB", 3.0f}));
+  CHECK(c.input_hw_gain["F,0"] == HwGainLevel{});
+  CHECK(c.sinks["S,0"].hw_gain.has_value());
+  if (c.sinks["S,0"].hw_gain)
+    CHECK(*c.sinks["S,0"].hw_gain == (HwGainLevel{"Speaker", "%", 40.0f}));
+  CHECK(c.sinks["T,0"].enabled);
+  CHECK(!c.sinks["T,0"].hw_gain.has_value());
 }
 
 // A file saved before sinks were found at runtime has the Pi's two under keys of their own, each
@@ -601,6 +646,7 @@ int main() {
   test_capture_delay_is_zero_unless_network_input_is_on();
   test_net_port_rides_the_control_path();
   test_sink_round_trip();
+  test_bad_hw_gain_entries_are_skipped();
   test_old_sink_keys_are_read();
   test_the_pi_config_file_still_loads();
   test_bluetooth_round_trip();
