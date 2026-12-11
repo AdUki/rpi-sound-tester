@@ -418,7 +418,7 @@ const char* denoise_refusal(const Control& ctl, unsigned ch, Denoise d) {
 DenoiseBench denoise_bench(unsigned rate, unsigned hops) {
   auto plan = std::make_shared<const DenoisePlan>(rate);
   const unsigned n = plan->n, hop = plan->hop;
-  hops = std::max(hops, 1u);
+  hops = std::max(hops, 2u);  // the seeding below cycles through all but the last hop of the input
   std::mt19937 rng(1);
   std::normal_distribution<float> nd(0.0f, 0.03f);
   std::vector<float> in(static_cast<size_t>(hops) * hop), out(in.size());
