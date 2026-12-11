@@ -1035,6 +1035,10 @@ void WebServer::install_routes() {
       [this](unsigned ch, const json& j, const httplib::Request&, httplib::Response& res) {
     // Denoise first: a refused one must not leave the gain half-applied.
     if (j.contains("denoise") || j.contains("mains_hz")) {
+      // Read, check and store as one: two requests at once must not both pass the cap, nor one
+      // that sets only mains_hz put back the level the other just changed.
+      static std::mutex m;
+      std::lock_guard<std::mutex> lk(m);
       const uint8_t cur = d_.ctl.inputs[ch].denoise.load();
       Denoise d = denoise_level(cur);
       unsigned hz = denoise_mains_hz(cur);
@@ -1044,9 +1048,6 @@ void WebServer::install_routes() {
         hz = j["mains_hz"].get<unsigned>();
         if (hz != 50 && hz != 60) return send_error(res, 400, "mains_hz must be 50 or 60");
       }
-      // Check and store as one: two requests at once must not both pass the cap.
-      static std::mutex m;
-      std::lock_guard<std::mutex> lk(m);
       if (const char* why = denoise_refusal(d_.ctl, ch, d))
         return send_error(res, channels().is_net(ch) ? 400 : 409, why);
       d_.ctl.inputs[ch].denoise.store(pack_denoise(d, hz));
