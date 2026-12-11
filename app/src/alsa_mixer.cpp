@@ -131,11 +131,12 @@ MixerScale mixer_scale(long lo, long hi, bool has_db, long mdb_lo, long mdb_hi, 
       return s;
     }
   }
+  // Percent of the raw range, from above a bottom step the dB scale says is mute.
   s.db = false;
-  s.raw_min = lo;
+  s.raw_min = has_db && mdb_lo <= kMuteMdb ? lo + 1 : lo;
   s.min = 0.0f;
   s.max = 100.0f;
-  s.usable = true;
+  s.usable = hi > s.raw_min;
   return s;
 }
 
@@ -596,6 +597,7 @@ int HwGain::read_locked() {
       }
     } else {
       v = mixer_percent(raw, scale_.raw_min, scale_.raw_max);
+      if (raw < scale_.raw_min) muted = true;
     }
     value_ = v;
     muted_ = muted;

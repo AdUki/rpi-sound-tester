@@ -113,8 +113,12 @@ void test_scale() {
   CHECK(s.usable && !s.db);
   CHECK_EQ(s.raw_min, 0L);
   CHECK_NEAR(s.max, 100.0, 1e-6);
-  s = mixer_scale(0, 1, true, kFakeMute, 0, kFakeMute, MixerDir::Playback);
+  // A mute bottom step is never 0 %: percent starts above it, and mute plus one step is no range.
+  s = mixer_scale(0, 4, true, kFakeMute, 0, kFakeMute, MixerDir::Playback);
   CHECK(s.usable && !s.db);
+  CHECK_EQ(s.raw_min, 1L);
+  CHECK(!mixer_scale(0, 1, true, kFakeMute, 0, 0, MixerDir::Playback).usable);
+  CHECK(!mixer_scale(0, 1, true, kFakeMute, 0, kFakeMute, MixerDir::Playback).usable);
   CHECK(!mixer_scale(5, 5, true, 0, 100, 0, MixerDir::Playback).usable);
 
   CHECK_NEAR(mixer_percent(-11520, -11520, 0), 0.0, 1e-6);
@@ -477,6 +481,31 @@ void test_percent_control() {
   CHECK(out->level() == (HwGainLevel{"Speaker", "%", 50.0f}));
 }
 
+// A percent control whose bottom step is mute never sets it, and reads it as muted.
+void test_percent_above_mute() {
+  Rig r;
+  FakeCard c = cmedia();
+  FakeDir& spk = c.elems[1].play;
+  spk.mute_bottom = true;
+  spk.lo = 0;
+  spk.hi = 4;
+  spk.cdb_lo = 4 * kFakeMute;  // lo + 1 reads as mute too: no dB scale to go by
+  spk.cdb_hi = 0;
+  spk.raw = 4;
+  r.w.cards["Device"] = c;
+  auto out = r.make("Device", MixerDir::Playback, false);
+  out->service(true);
+  CHECK_EQ(out->info().unit, std::string("%"));
+  std::string err;
+  CHECK(out->apply(value(0.0f), &err) == HwGain::Set::Ok);
+  CHECK_EQ(r.play("Device", "Speaker").raw, 1L);
+  CHECK(!out->info().muted);
+  r.play("Device", "Speaker").raw = 0;  // alsamixer: the mute step
+  out->service(true);
+  CHECK(out->info().muted);
+  CHECK_NEAR(out->info().value, 0.0, 1e-6);
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +522,7 @@ int main() {
   test_saved_level_must_match();
   test_nearest_step();
   test_percent_control();
+  test_percent_above_mute();
   test_refused_request_changes_nothing();
   test_replug_restores_only_what_was_set();
   return report("test_mixer");
