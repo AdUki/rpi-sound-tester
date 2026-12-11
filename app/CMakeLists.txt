@@ -136,6 +136,7 @@ add_library(soundtester_core STATIC
   src/bt_player.cpp
   src/capture.cpp
   src/config.cpp
+  src/denoiser.cpp
   src/device_input.cpp
   src/devices.cpp
   src/engine_core.cpp
@@ -149,6 +150,7 @@ add_library(soundtester_core STATIC
   src/net_audio.cpp
   src/sink_out.cpp
   src/util/log.cpp
+  src/util/real_fft.cpp
   src/util/sysinfo.cpp
   src/webserver.cpp
   src/ws_hub.cpp

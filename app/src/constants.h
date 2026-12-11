@@ -133,14 +133,30 @@ inline constexpr size_t kXcorrMaxFft = 1u << 20;
 inline constexpr float kXcorrTonalShare = 0.93f;
 inline constexpr float kXcorrOnsetRiseDb = 10.0f;
 
-// Denoise (a microphone on an input; InputControl::denoise). From Soft up the engine runs the
-// input through a comb notch at the mains frequency, H(z) = (1 - z^-N) / (1 - g z^-N) with N one
-// mains period: zeros at DC and every harmonic, ~0.3 Hz wide at g = 0.98, +0.09 dB at most in
-// between. On the bench's two USB mics (2026-11-30) hum was 99 % of the noise and this took it
-// from -30 / -44 dBFS to -58: g 0.99 and up already lost the drifting mains (-54..-44), and the
-// notch's echo of a stimulus one period later is 1 - g. Settles with a time constant of
-// 1 / (1 - g) periods (1 s at 50 Hz): -40 dB ~4.6 s after it is switched on. A steady tone on a
-// mains harmonic (1 kHz, 3 kHz) is notched out with the hum; 996.09375 Hz passes.
+// Denoise (a microphone on an input; InputControl::denoise). Two stages, from Soft up.
+//
+// First a comb notch at the mains frequency, on the live signal (zero latency, so an output routed
+// from the input gets it too): H(z) = (1 - z^-N) / (1 - g z^-N) with N one mains period: zeros at
+// DC and every harmonic, ~0.3 Hz wide at g = 0.98, +0.09 dB at most in between. On the bench's two
+// USB mics (2026-11-30) hum was 99 % of the noise and this took it from -30 / -44 dBFS to -58: g
+// 0.99 and up already lost the drifting mains (-54..-44), and the notch's echo of a stimulus one
+// period later is 1 - g. Settles with a time constant of 1 / (1 - g) periods (1 s at 50 Hz): -40 dB
+// ~4.6 s after it is switched on. A steady tone on a mains harmonic (1 kHz, 3 kHz) is notched out
+// with the hum; 996.09375 Hz passes.
+//
+// Then mic-radio's spectral denoiser (denoiser.h), on the capture axis only: STFT with 2048-point
+// Hann frames at 48 kHz (4096 at 96 kHz: 23.4 Hz bins either way), hop a quarter frame; the noise
+// per bin is the minimum of the smoothed power over the last ~2 s (minimum statistics), a
+// decision-directed Wiener gain floored at the level's depth, smoothed across frequency (widely
+// above 2 kHz) and in time (opens in ~20 ms, closes in ~100 ms). Latency one frame (42.7 ms),
+// which the engine compensates: an index is still one instant on every column.
+//
+//   level   depth  oversub   mic-radio README: steady hiss  speech
+//   soft    12 dB  1.5                          -11 dB      -1.6 dB
+//   medium  20 dB  2.5                          -20 dB      -2.4 dB
+//   hard    36 dB  4                            -35 dB      -3.1 dB
+//
+// Anything steady is noise to it: a steady tone or the noise generator fades out within ~2 s.
 inline constexpr float kHumCombPole = 0.98f;
 inline constexpr unsigned kMainsDefaultHz = 50;
 // From Medium up, xcorr weights each frequency by how far it rises above its own steady floor:
@@ -153,6 +169,29 @@ inline constexpr float kDenoiseHardStrength = 3.0f;
 inline constexpr size_t kDenoiseSegMin = 256;   // segment length bounds (power of two); the
 inline constexpr size_t kDenoiseSegMax = 8192;  // window is cut in ~31 overlapping segments
 inline constexpr size_t kDenoiseMinSegments = 5;  // fewer and there is no floor to estimate
+
+// The spectral stage's numbers, mic-radio's (denoise.js).
+inline constexpr unsigned kDenoiseFftAt48k = 2048;  // doubled per doubling of the rate
+inline constexpr unsigned kDenoiseOverlap = 4;      // hop = frame / 4
+inline constexpr float kDenoisePsdAlpha = 0.7f;     // power smoothing per hop
+inline constexpr float kDenoiseBias = 2.5f;         // the minimum's bias back up to the mean
+inline constexpr float kDenoisePriorKeep = 0.98f;   // decision-directed a priori SNR
+inline constexpr unsigned kDenoiseSubWindows = 8;   // the minimum over 8 sub-windows...
+inline constexpr double kDenoiseSubWindowS = 0.25;  // ...of 0.25 s: the last ~2 s
+inline constexpr double kDenoiseTauUpS = 0.02, kDenoiseTauDownS = 0.1;  // gain opens, closes
+inline constexpr double kDenoiseSmoothOctave = 0.5;     // across frequency, up to half an octave
+inline constexpr double kDenoiseSmoothFromHz = 2000.0;  // from here up (neighbours below)
+inline constexpr float kDenoiseNoiseMin = 1e-20f, kDenoisePowerMin = 1e-30f;
+// Switching fades over this; the first kDenoiseWarmFrames valid frames only seed the smoothed
+// power; a run of kDenoiseGapFrames exact zeros (nothing captured: a hole, a cold start) keeps the
+// frames around it out of the noise estimate.
+inline constexpr unsigned kDenoiseFadeMs = 20, kDenoiseWarmFrames = 4, kDenoiseGapFrames = 64;
+inline constexpr float kDenoiseDepthDb[4] = {0.0f, 12.0f, 20.0f, 36.0f};  // by Denoise
+inline constexpr float kDenoiseOversub[4] = {0.0f, 1.5f, 2.5f, 4.0f};
+// How many columns may run the spectral stage at once. Analog (engine card) columns run on the
+// audio thread, so their cap is its CPU: ~1 ms a frame per column on the Pi 3, one frame per block.
+inline constexpr unsigned kDenoiseAdcMax = 2;
+inline constexpr unsigned kDenoiseMaxColumns = 8;  // all threads together
 
 inline constexpr unsigned kListenChunkFrames = 4096;
 inline constexpr unsigned kMaxListenStreams = 12;

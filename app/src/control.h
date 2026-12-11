@@ -26,7 +26,7 @@ inline constexpr uint8_t pack_denoise(Denoise d, unsigned mains_hz) {
 inline constexpr Denoise denoise_level(uint8_t packed) { return static_cast<Denoise>(packed & 3u); }
 inline constexpr unsigned denoise_mains_hz(uint8_t packed) { return (packed & 0x80u) ? 60 : 50; }
 // The noise weighting a delay measurement applies for a level (CaptureStore::xcorr's
-// over-subtraction factor): 0 = none. Soft only removes the hum.
+// over-subtraction factor): 0 = none. Soft: no xcorr weighting (the ring is still denoised).
 inline constexpr float denoise_strength(Denoise d) {
   return d == Denoise::Hard ? kDenoiseHardStrength
          : d == Denoise::Medium ? kDenoiseMediumStrength : 0.0f;
@@ -54,11 +54,23 @@ struct InputControl {
   // persisted, and never set on an ADC channel.
   std::atomic<bool> bypass{false};
   // Denoise, for a microphone on this input (local ADC or capture device, never a network
-  // channel): from Soft up the engine strips the mains hum before the ring; from Medium up a
-  // delay measurement against the input also weights out steady background noise. Packed so the
-  // level and the mains frequency are one atomic (pack_denoise); Off keeps the frequency.
+  // channel). From Soft up: the mains comb on the live path, then mic-radio's spectral denoiser
+  // on the capture axis (denoiser.h); Medium/Hard also weight xcorr. Packed so the level and the
+  // mains frequency are one atomic (pack_denoise); Off keeps the frequency.
   std::atomic<uint8_t> denoise{pack_denoise(Denoise::Off, kMainsDefaultHz)};
+  // A hardware gain change of this input that the engine's own gain does not see (an ALSA capture
+  // volume): added by whoever moves it, taken (exchange 0) by the thread running the column's
+  // denoiser, which rescales its noise estimate instead of letting the noise swell back for ~2 s.
+  std::atomic<float> level_step_db{0.0f};
 };
+
+// Records a hardware level step of `db` on an input for its denoiser (InputControl::level_step_db):
+// steps add up until the denoiser's thread takes them.
+inline void add_level_step_db(InputControl& in, float db) {
+  float cur = in.level_step_db.load(std::memory_order_relaxed);
+  while (!in.level_step_db.compare_exchange_weak(cur, cur + db, std::memory_order_relaxed)) {
+  }
+}
 
 // The xcorr weighting an input's Denoise asks for (0 = none).
 inline float denoise_strength(const InputControl& in) {

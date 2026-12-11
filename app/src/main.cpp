@@ -26,6 +26,7 @@
 #include "config.h"
 #include "constants.h"
 #include "control.h"
+#include "denoiser.h"
 #include "devices.h"
 #include "kmsg_watch.h"
 #include "ring_buffer.h"
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
   bool bluetooth = false;
   bool no_bluetooth = false;
   bool verbose = false;
+  bool bench_denoise = false;
   unsigned sim_stagger = 0;
   std::string board_path = "/etc/soundtester/board.json";
   std::string device;
@@ -159,7 +161,22 @@ int main(int argc, char** argv) {
   app.add_option("--config", config_path, "Path to the default config");
   app.add_option("--data-dir", data_dir, "Where saved settings live (the writable partition)");
   app.add_flag("-v,--verbose", verbose, "Debug logging");
+  app.add_flag("--bench-denoise", bench_denoise,
+               "Time Denoise's spectral stage on this CPU at --rate (default 96000), print it and "
+               "exit. Opens no device, so it can run beside the service");
   CLI11_PARSE(app, argc, argv);
+
+  if (bench_denoise) {
+    const unsigned r = rate ? rate : 96000;
+    const st::DenoisePlan plan(r);
+    const st::DenoiseBench b = st::denoise_bench(r, 2000);
+    const double frames_per_s = static_cast<double>(r) / plan.hop;
+    std::printf("denoise at %u Hz (frame %u, hop %u): fft %.1f us, ifft %.1f us, per-bin %.1f us, "
+                "whole frame %.1f us = %.1f %% of one core per denoised input\n",
+                r, plan.n, plan.hop, b.fft_us, b.ifft_us, b.frame_us - b.fft_us - b.ifft_us,
+                b.frame_us, 100.0 * b.frame_us * frames_per_s / 1e6);
+    return 0;
+  }
 
   st::init_logging(verbose);
   snd_lib_error_set_handler(alsa_lib_message);

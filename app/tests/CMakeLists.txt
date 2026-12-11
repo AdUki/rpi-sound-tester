@@ -26,6 +26,7 @@ add_st_test(test_bluetooth)
 add_st_test(test_engine)
 add_st_test(test_board)
 add_st_test(test_analysis)
+add_st_test(test_denoiser)
 # The golden files a test compares against are read from the source tree, never copied.
 target_compile_definitions(test_config PRIVATE ST_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 foreach(t test_board test_net_protocol)
