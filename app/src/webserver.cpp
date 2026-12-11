@@ -1585,6 +1585,7 @@ void WebServer::install_routes() {
                         {"port", d_.net.port()},
                         {"delay_ms", d_.ctl.net.delay_ms.load()},
                         {"delay_frames", delay},
+                        {"forget_after_min", d_.ctl.net.forget_after_min.load()},
                         {"rate", d_.engine.rate()},
                         {"n_now", d_.ring.counter()},
                         {"unix_ms", unix_ms_now()},
@@ -1596,7 +1597,7 @@ void WebServer::install_routes() {
                         {"channels", chans}});
   });
 
-  // Body: {"enabled": bool, "delay_ms": N, "port": N}. Changing the port rebinds the listener,
+  // Body: {"enabled": bool, "delay_ms": N, "port": N, "forget_after_min": N}. Changing the port rebinds the listener,
   // which drops any connected sender — there is no way to move a listening socket without that.
   svr.Put("/api/net", json_route([this](const json& j, const httplib::Request&,
                                         httplib::Response& res) {
@@ -1626,6 +1627,10 @@ void WebServer::install_routes() {
           j["delay_ms"].get<int>(), static_cast<int>(kNetDelayMinMs),
           static_cast<int>(kNetDelayMaxMs)));
       d_.ctl.net.delay_ms.store(ms);
+    }
+    if (j.contains("forget_after_min")) {
+      d_.ctl.net.forget_after_min.store(static_cast<uint32_t>(std::clamp<int>(
+          j["forget_after_min"].get<int>(), 0, static_cast<int>(kNetForgetMaxMin))));
     }
     std::lock_guard<std::mutex> lk(delay_m_);
     if (j.contains("enabled")) d_.ctl.net.enabled.store(j["enabled"].get<bool>());
@@ -1662,6 +1667,7 @@ void WebServer::install_routes() {
                         {"port", d_.net.port()},
                         {"delay_ms", d_.ctl.net.delay_ms.load()},
                         {"delay_frames", d_.ctl.net.delay_frames.load()},
+                        {"forget_after_min", d_.ctl.net.forget_after_min.load()},
                         {"inputs", d_.net.count()},
                         {"inputs_configured", d_.ctl.net.inputs.load()},
                         {"inputs_max", opt_.net_inputs_max},

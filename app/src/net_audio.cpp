@@ -217,6 +217,8 @@ struct NetAudioServer::Channel {
   int pin = -1;
   // release_seq_ when the channel was last let go: the lower, the longer it has been free.
   uint64_t released_seq = 0;
+  // The clock when it was last let go (0: never, or forgotten since), for forget_released().
+  uint64_t released_ns = 0;
 
   // Caller holds m.
   std::string device_locked() const {
@@ -547,6 +549,7 @@ void NetAudioServer::release_channels(unsigned base, unsigned count) {
       // Before the claim goes: nobody may shut the socket down once its session can close it.
       c.holder_fd = -1;
       c.released_seq = release_seq_.fetch_add(1) + 1;
+      c.released_ns = clock_.now_ns();
     }
     c.src_rate.store(0);
     c.last_audio_ns.store(0);
@@ -592,6 +595,7 @@ void NetAudioServer::accept_loop() {
     for (int lfd : listen_fds_) pfds.push_back(pollfd{lfd, POLLIN, 0});
     const int pr = poll(pfds.data(), pfds.size(), 250);
     mark_rates();  // the frames_per_s cadence: see RateMeter
+    forget_released();
     if (pr <= 0) continue;
 
     size_t which = pfds.size();
@@ -1323,13 +1327,46 @@ bool NetAudioServer::channel_connected(unsigned c) const {
   return c < count() && chans_[c]->claimed.load(std::memory_order_relaxed);
 }
 
-bool NetAudioServer::forget_channel(unsigned c) {
+bool NetAudioServer::forget_channel(unsigned c) { return forget(c, UINT64_MAX, false); }
+
+unsigned NetAudioServer::forget_released() {
+  const uint64_t minutes = ctl_.net.forget_after_min.load();
+  if (minutes == 0) return 0;
+  const uint64_t after = minutes * 60 * 1000000000ull;
+  const uint64_t now = clock_.now_ns();
+  if (now < after) return 0;
+  unsigned n = 0;
+  for (unsigned c = 0; c < count(); ++c) {
+    Channel& ch = *chans_[c];
+    if (ch.claimed.load()) continue;
+    std::string who;
+    {
+      std::lock_guard<std::mutex> lock(ch.m);
+      if (ch.released_ns == 0 || ch.released_ns > now - after) continue;
+      who = ch.last_device;
+    }
+    if (!forget(c, now - after, true)) continue;
+    LOG_INFO("net: NET {} ({}) unused for {} min — forgotten", c + 1, who, minutes);
+    ++n;
+  }
+  return n;
+}
+
+bool NetAudioServer::forget(unsigned c, uint64_t released_by_ns, bool only_released) {
   if (c >= count()) return false;
   Channel& ch = *chans_[c];
   // Held as a claim while it is cleared, so a sender arriving meanwhile is given another channel
   // rather than one being wiped under it.
   bool expected = false;
   if (!ch.claimed.compare_exchange_strong(expected, true)) return false;
+  if (only_released) {
+    // Checked again under the claim: a sender may have come and gone since the caller looked.
+    std::lock_guard<std::mutex> lock(ch.m);
+    if (ch.released_ns == 0 || ch.released_ns > released_by_ns) {
+      ch.claimed.store(false);
+      return false;
+    }
+  }
   ch.timeline.reset();
   ch.frames_received.store(0);
   ch.late_drops.store(0);
@@ -1356,6 +1393,7 @@ bool NetAudioServer::forget_channel(unsigned c) {
     ch.stream_base = 0;
     ch.stream_count = 1;
     ch.stream_index = 1;
+    ch.released_ns = 0;
   }
   ch.claimed.store(false);
   return true;

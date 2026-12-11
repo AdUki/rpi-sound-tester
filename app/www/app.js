@@ -1662,6 +1662,8 @@ function buildNet() {
   const have = !!(state.limits && state.limits.net);
   $('netna').hidden = have;
   ['neten', 'netdelay', 'netport'].forEach(id => { $(id).closest('label').hidden = !have; });
+  // Shown once /api/net has said it knows the setting (refreshNet).
+  $('netforget').closest('label').hidden = true;
   if (!have) return;
 
   $('netdelay').min = state.limits.net_delay_min_ms;
@@ -1700,6 +1702,14 @@ function buildNet() {
   $('neten').onchange = push;
   $('netdelay').onchange = push;
   $('netport').onchange = push;
+  $('netforget').onchange = () => {
+    const v = parseInt($('netforget').value, 10);
+    if (!(v >= 0)) return;
+    put('/net', {forget_after_min: v}).then(r => {
+      netState = Object.assign(netState || {}, r);
+      $('netforget').value = r.forget_after_min;
+    }).catch(e => { $('netmsg').textContent = e.message; });
+  };
 
   refreshNet();
 }
@@ -1760,6 +1770,9 @@ function refreshNet() {
     if (document.activeElement !== $('neten')) $('neten').checked = n.enabled;
     if (document.activeElement !== $('netdelay')) $('netdelay').value = n.delay_ms;
     if (document.activeElement !== $('netport')) $('netport').value = n.port;
+    $('netforget').closest('label').hidden = n.forget_after_min === undefined;
+    if (n.forget_after_min !== undefined && document.activeElement !== $('netforget'))
+      $('netforget').value = n.forget_after_min;
     renderNetCount();
     if (!$('netmsg').textContent || netPollOwnsMsg) {
       netPollOwnsMsg = true;

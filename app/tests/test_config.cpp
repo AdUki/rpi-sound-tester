@@ -350,8 +350,9 @@ void test_old_sink_keys_are_read() {
 //
 // tests/data/pi-config-v2.json is what the code wrote for it until the network input count became a
 // setting; pi-config-v3.json until inputs got Denoise, with net.inputs and the ring columns the
-// per-input arrays are laid out for; pi-config-v4.json is what this code writes, each input's
-// denoise and mains_hz added. All are pinned the same way: a change that alters a single
+// per-input arrays are laid out for; pi-config-v4.json until network channels were forgotten
+// after a while, each input's denoise and mains_hz added; pi-config-v5.json is what this code
+// writes, net.forget_after_min added. All are pinned the same way: a change that alters a single
 // byte of what a Pi reads or writes fails here rather than on a Pi. Like the file a save leaves on
 // /data, none ends in a newline.
 void check_pi_config(const Config& c) {
@@ -386,22 +387,23 @@ void test_the_pi_config_file_still_loads() {
   const std::string v2 = read_file(ST_TEST_DATA_DIR "/pi-config-v2.json");
   const std::string v3 = read_file(ST_TEST_DATA_DIR "/pi-config-v3.json");
   const std::string v4 = read_file(ST_TEST_DATA_DIR "/pi-config-v4.json");
-  CHECK(!v1.empty() && !v2.empty() && !v3.empty() && !v4.empty());
-  if (v1.empty() || v2.empty() || v3.empty() || v4.empty()) return;
+  const std::string v5 = read_file(ST_TEST_DATA_DIR "/pi-config-v5.json");
+  CHECK(!v1.empty() && !v2.empty() && !v3.empty() && !v4.empty() && !v5.empty());
+  if (v1.empty() || v2.empty() || v3.empty() || v4.empty() || v5.empty()) return;
 
   Config c;
   std::string err;
   CHECK(Config::from_json(v1, &c, &err));
   if (!err.empty()) std::cout << "  parse error: " << err << "\n";
   check_pi_config(c);
-  CHECK(same_bytes(c.to_json(), v4));
+  CHECK(same_bytes(c.to_json(), v5));
 
   // The older files read to the same, and every one writes the newest.
-  for (const std::string* text : {&v2, &v3, &v4}) {
+  for (const std::string* text : {&v2, &v3, &v4, &v5}) {
     Config d;
     CHECK(Config::from_json(*text, &d, &err));
     check_pi_config(d);
-    CHECK(same_bytes(d.to_json(), v4));
+    CHECK(same_bytes(d.to_json(), v5));
   }
 
   // And the way a Pi does both: loaded as the boot defaults, saved again.
@@ -411,7 +413,7 @@ void test_the_pi_config_file_still_loads() {
   ConfigStore store(ST_TEST_DATA_DIR "/pi-config-v1.json", dir);
   const Config loaded = store.load();
   CHECK(store.save(loaded, &err));
-  CHECK(same_bytes(read_file(store.saved_path()), v4));
+  CHECK(same_bytes(read_file(store.saved_path()), v5));
   unlink(store.saved_path().c_str());
   rmdir(dir.c_str());
 }

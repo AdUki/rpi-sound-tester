@@ -152,6 +152,7 @@ std::string Config::to_json() const {
   j["net"] = {{"enabled", net_enabled},
               {"port", net_port},
               {"delay_ms", net_delay_ms},
+              {"forget_after_min", net_forget_after_min},
               {"inputs", net_inputs}};
   // What the per-column arrays above are laid out as: the running layout, which is not
   // necessarily net.inputs' (a count changed and saved, but not yet restarted into).
@@ -221,6 +222,7 @@ bool Config::from_json(const std::string& text, Config* out, std::string* err) {
       c.net_enabled = j["net"].value("enabled", c.net_enabled);
       c.net_port = j["net"].value("port", c.net_port);
       c.net_delay_ms = j["net"].value("delay_ms", c.net_delay_ms);
+      c.net_forget_after_min = j["net"].value("forget_after_min", c.net_forget_after_min);
       c.net_inputs = j["net"].value("inputs", c.net_inputs);
     }
     if (j.contains("columns")) {
@@ -315,6 +317,8 @@ void Config::apply_to(Control& ctl, unsigned rate) const {
   ctl.net.bt_input.store(bluetooth.input);
   ctl.net.port.store(static_cast<uint16_t>(std::clamp(net_port, kNetPortMin, kNetPortMax)));
   ctl.net.delay_ms.store(dms);
+  ctl.net.forget_after_min.store(static_cast<uint32_t>(
+      std::clamp(net_forget_after_min, 0, static_cast<int>(kNetForgetMaxMin))));
   ctl.net.delay_frames.store(net_delay_frames(ctl.net, rate));
   ctl.net.inputs.store(net_inputs);
 
@@ -415,6 +419,7 @@ Config Config::from_control(const Control& ctl, const Config& base) {
   c.net_enabled = ctl.net.enabled.load();
   c.net_port = ctl.net.port.load();
   c.net_delay_ms = static_cast<int>(ctl.net.delay_ms.load());
+  c.net_forget_after_min = static_cast<int>(ctl.net.forget_after_min.load());
   c.net_inputs = ctl.net.inputs.load();
   return c;
 }

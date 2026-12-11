@@ -214,6 +214,10 @@ inline constexpr int kNetTakeBackMs = 1000;
 inline constexpr uint64_t kNetStreamingNs = 1000000000ull;
 // A stream that has sent no audio for this long is disconnected and its inputs freed.
 inline constexpr uint64_t kNetIdleDropMs = 30ull * 60 * 1000;
+// A channel no sender has been on for this long is forgotten (net.forget_after_min; 0 = never),
+// as DELETE /api/net/channels/{n} would. The longest it can be set to is a week.
+inline constexpr unsigned kNetForgetDefaultMin = 30;
+inline constexpr unsigned kNetForgetMaxMin = 7 * 24 * 60;
 // How many displaced streams (live ones whose run a newer open took over) are remembered.
 inline constexpr size_t kNetDisplacedMax = 64;
 

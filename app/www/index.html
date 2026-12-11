@@ -264,6 +264,8 @@
     <label class="en" title="Accept network senders"><input type="checkbox" id="neten"> Enable network input</label>
     <label>Alignment delay <input id="netdelay" type="number" min="0" max="2000" step="50"> ms</label>
     <label>Port <input id="netport" type="number" min="1" max="65535" step="1"></label>
+    <label title="A sender's inputs are kept for it while it is away, so it comes back to the same ones. After this many minutes without it they are removed from the list. 0 keeps them until removed by hand.">Forget gone senders after
+      <input id="netforget" type="number" min="0" max="10080" step="5"> min (0 = never)</label>
     <span id="netmsg" class="muted small"></span>
     <div class="btrow">
       <label title="How many network inputs there are. Each one keeps its own stretch of the capture ring in RAM whether or not anything is sent to it, so the count is fixed when the tester starts.">Network inputs

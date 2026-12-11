@@ -93,6 +93,8 @@ struct Config {
   bool net_enabled = true;
   int net_port = kNetPort;
   int net_delay_ms = static_cast<int>(kNetDelayDefaultMs);
+  // Minutes after its sender has gone that a network channel is forgotten; 0 = never.
+  int net_forget_after_min = static_cast<int>(kNetForgetDefaultMin);
   // How many network inputs the ring is built with. Read once at startup (main), since it decides
   // the ring's columns: a change takes effect at the next start.
   unsigned net_inputs = kNetInputsDefault;

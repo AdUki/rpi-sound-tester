@@ -272,6 +272,9 @@ class NetAudioServer {
   // its counters and whose it was forgotten, so a returning sender is no longer steered back to
   // it. False, and nothing changed, while a sender is on it.
   bool forget_channel(unsigned c);
+  // Forgets every channel whose sender went at least net.forget_after_min ago (none while that is
+  // 0). The accept loop calls it; returns how many it forgot.
+  unsigned forget_released();
   uint16_t port() const { return ctl_.net.port.load(); }
   bool listening() const { return listening_.load(); }
   std::string last_error() const;
@@ -347,6 +350,9 @@ class NetAudioServer {
   mutable std::mutex rate_m_;
   mutable std::vector<RateMeter> rates_;
   void mark_rates() const;
+  // forget_channel(), and with only_released, only if the channel was let go no later than
+  // released_by_ns (checked once it is held).
+  bool forget(unsigned c, uint64_t released_by_ns, bool only_released);
   // Counts releases, so a free channel can say how long ago it was let go.
   std::atomic<uint64_t> release_seq_{0};
   // Instance ids of live streams whose run a newer open of the same machine and stream took over,

@@ -747,8 +747,8 @@ Ring slots are permanent; `active` turns true on first use and stays until `DELE
 ### `GET /api/net`
 ```json
 {"enabled": true, "listening": true, "port": 4010, "delay_ms": 1000,
- "delay_frames": 96000, "rate": 96000, "n_now": 1466240, "unix_ms": 1795077781797,
- "lead_seconds": 1.0, "error": "", "inputs": 6, "inputs_configured": 6, "inputs_max": 10,
+ "delay_frames": 96000, "forget_after_min": 30, "rate": 96000, "n_now": 1466240,
+ "unix_ms": 1795077781797, "lead_seconds": 1.0, "error": "", "inputs": 6, "inputs_configured": 6, "inputs_max": 10,
  "channels": [{"channel": 0, "input": 6, "connected": true, "connects": 1,
                "connected_since_ms": 1795077760533, "peer": "192.168.1.7:41154",
                "name": "thinkpad", "stream": "main", "last_stream": "main",
@@ -788,7 +788,8 @@ Ring slots are permanent; `active` turns true on first use and stays until `DELE
 
 ### `DELETE /api/net/channels/{n}`
 Forgets a free channel: `active` false, counters and `last_device` cleared, no longer reserved for its
-last sender. Routing and ring audio stay. 409 while a sender is on it.
+last sender. Routing and ring audio stay. 409 while a sender is on it. The tester does the same by
+itself to a channel whose sender left `forget_after_min` ago (`PUT /api/net`).
 
 ### Rates, formats and multi-channel senders
 Any usual rate; `S16_LE`, `S24_3LE`, `S32_LE`, `FLOAT_LE`; no `plug:` needed. `ENCODING=vorbis`
@@ -816,15 +817,20 @@ same machine under two host names, or an older plugin) is refused with `ST_HELLO
 application gets `EBUSY` and `snd_pcm_prepare()` fails until the newer open goes. If the old session
 does not let go within 1 s, the new one is refused and retries.
 
-**30 minutes without audio** disconnects a stream (its inputs remain its place). The tester says
-`BYE`, so the plugin reconnects only when audio resumes (an older plugin on the next PCM call).
+**30 minutes without audio** disconnects a stream (its inputs remain its place, until
+`forget_after_min` forgets them). The tester says `BYE`, so the plugin reconnects only when audio
+resumes (an older plugin on the next PCM call).
 
 ### `PUT /api/net`
-`{"enabled": true, "delay_ms": 1000, "port": 4010, "inputs": 8}` → `{enabled, listening, port,
-delay_ms, delay_frames, inputs, inputs_configured, inputs_max, error}`; a failed bind is still 200:
-check `listening` and `error`.
+`{"enabled": true, "delay_ms": 1000, "port": 4010, "inputs": 8, "forget_after_min": 30}` →
+`{enabled, listening, port, delay_ms, delay_frames, forget_after_min, inputs, inputs_configured,
+inputs_max, error}`; a failed bind is still 200: check `listening` and `error`.
 - `port` — 1–65503 (else 400). Rebinds and drops senders; only stored while disabled.
 - `delay_ms` — clamped to `limits.net_delay_min_ms`…`max_ms` (0–2000).
+- `forget_after_min` — a channel its sender (network or Bluetooth input) left this many minutes
+  ago is forgotten as by `DELETE /api/net/channels/{n}`: off the console, and a returning sender
+  takes the lowest free input instead of its old one. Default 30, clamped to 0–10080 (a week);
+  0 = keep until forgotten by hand. Checked while network input is enabled.
 - `inputs` — `limits.net_inputs_min`…`max` (else 400). Each pins a ring column (~37 MB at 96 kHz,
   20 MB with the shortened ring), so it is saved immediately to `net.inputs` (alone) and applies after
   `POST /api/system/restart`; a failed save fills `error`. `--net-inputs N` overrides. If RAM is short
@@ -932,7 +938,7 @@ spectrum. Global, last writer wins, all on after restart.
 ### `POST /api/config/save`
 Writes `/data/config.json` (remounting `/data` rw briefly): input gains/mutes, routing (sinks by
 device id), generators, channel map, names, `loopback_offset_samples`, listen codec/bitrate, network
-input (enabled, port, delay), Bluetooth (radio, name, pairable, timeout, input switch, output
+input (enabled, port, delay, forget time), Bluetooth (radio, name, pairable, timeout, input switch, output
 device) — not pairings. → `{"ok": true, "path": "/data/config.json"}`; 500 if `/data` is not mounted
 (`data_persistent: false`).
 

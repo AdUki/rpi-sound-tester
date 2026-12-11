@@ -222,6 +222,9 @@ struct NetControl {
   // How many network inputs the NEXT start gives the ring (net.inputs). Read by a save and the
   // API only: the running count is channels().net, fixed at startup.
   std::atomic<uint32_t> inputs{kNetInputsDefault};
+  // Minutes a channel stays remembered after its sender has gone, before it is forgotten; 0 keeps
+  // it until it is forgotten by hand.
+  std::atomic<uint32_t> forget_after_min{kNetForgetDefaultMin};
 };
 
 // The delay_frames that the switches and delay_ms above imply. There is one expression for it, here,
