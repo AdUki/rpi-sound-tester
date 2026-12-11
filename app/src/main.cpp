@@ -282,9 +282,11 @@ int main(int argc, char** argv) {
   engine.set_net(&net);
   if (cfg.net_enabled) net.start(ctl.net.port.load());
 
-  // Sinks are found at runtime, and each hands the engine its ring when it is: see Devices.
+  // Sinks are found at runtime, and each hands the engine its ring when it is: see Devices. Their
+  // own volumes are set again when found only on the appliance: a workstation's mixers are read,
+  // never set behind its back.
   st::Devices devices(ctl, engine, board, sim ? std::string() : eopt.device, extra_sinks,
-                      extra_inputs);
+                      extra_inputs, !sim && !board.desktop);
   // The Bluetooth output: a sink on bluez-alsa's playback PCM, which no scan finds. Stereo, as A2DP
   // is, at whichever of SBC's rates the speaker agreed to.
   if (run_bt) {
@@ -327,7 +329,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  devices.start(cfg.sinks, cfg.input_sync_ms);
+  devices.start(cfg.sinks, cfg.input_sync_ms, cfg.input_hw_gain);
 
   // What a speaker the output plays to is told it is playing, and what its buttons do: the same
   // switch, mutes and routing as the console's (bt_player.h). The sink is bound by the first scan,

@@ -60,6 +60,12 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
     early by its latency beyond the Octo's (`EngineCore` renders them ahead into `gen_hist_`), so
     every output plays a ping at once; its marker is where an OUT→IN loopback shows it. HDMI: CEA-861
     layouts (`sink_layout.h`); others: stereo and their own width.
+  - **HwGain** (`alsa_mixer.cpp`, per bound non-engine hw device and direction): the device's own
+    ALSA volume (`hw_gain`): a control picked from its card's list (`hw_control`, persisted per id
+    and direction), defaulting by name only on a card with one PCM that way. Opened and refreshed
+    by the scan, set from the web thread under its own mutex, never on the audio/DeviceInput/
+    SinkOutput threads. Restores the saved level and switches on only when `!sim && !desktop`
+    (elsewhere only a PUT writes). `MixerBackend` lets `test_mixer`/`test_devices` fake the card.
 - **Denoise**: the mains comb (`EngineCore::hum_filter`) on the live path, then mic-radio's spectral
   denoiser (`denoiser.cpp`, latency N = 42.7 ms, compensated) on the capture axis: ADC columns on
   the audio thread, read N ahead out of the capture delay line (delay ≥ N while any runs;

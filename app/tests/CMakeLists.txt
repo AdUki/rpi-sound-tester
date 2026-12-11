@@ -28,6 +28,8 @@ add_st_test(test_board)
 add_st_test(test_analysis)
 add_st_test(test_denoiser)
 add_st_test(test_device_placer)
+add_st_test(test_mixer)
+add_st_test(test_devices)
 # The golden files a test compares against are read from the source tree, never copied.
 target_compile_definitions(test_config PRIVATE ST_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 foreach(t test_board test_net_protocol)

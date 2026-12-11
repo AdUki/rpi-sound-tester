@@ -127,6 +127,7 @@ target_compile_definitions(third_party INTERFACE SPDLOG_HEADER_ONLY)
 
 add_library(soundtester_core STATIC
   src/alsa_devices.cpp
+  src/alsa_mixer.cpp
   src/analysis.cpp
   src/audio_backend.cpp
   src/audio_engine.cpp

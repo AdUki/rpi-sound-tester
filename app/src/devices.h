@@ -2,6 +2,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "alsa_devices.h"
+#include "alsa_mixer.h"
 #include "board.h"
 #include "config.h"
 #include "device_input.h"
@@ -58,8 +60,11 @@ class Devices {
   // `engine_device` is the engine card's ALSA name, "" for none; every PCM on that card is the
   // engine's. `extra_sinks` and `extra_inputs` are ALSA names to play to and capture from although
   // no scan finds them: a desktop's "pipewire", say. A name in both is one device.
+  // `hw_gain_restore`: an appliance, where each device's saved volume is set again and its switch
+  // turned on whenever it is found. A workstation's mixers are only read until a PUT sets one.
   Devices(Control& ctl, AudioEngine& engine, const Board& board, std::string engine_device,
-          std::vector<std::string> extra_sinks, std::vector<std::string> extra_inputs = {});
+          std::vector<std::string> extra_sinks, std::vector<std::string> extra_inputs = {},
+          bool hw_gain_restore = false);
   ~Devices();
   Devices(const Devices&) = delete;
   Devices& operator=(const Devices&) = delete;
@@ -81,7 +86,13 @@ class Devices {
   // Takes the saved settings of every sink and the saved sync delay of every capture device, binds
   // every device present now, and keeps looking for devices that come and go until stop().
   void start(const std::map<std::string, SinkConfig>& saved,
-             const std::map<std::string, float>& input_sync_ms = {});
+             const std::map<std::string, float>& input_sync_ms = {},
+             const std::map<std::string, HwGainLevel>& input_hw_gain = {});
+  // What the devices' own controls are opened with: ALSA's, unless a test stands in. Before
+  // start().
+  void set_mixer_factory(std::function<std::unique_ptr<MixerBackend>()> f) {
+    mixer_factory_ = std::move(f);
+  }
 
   // A device's sync delay: latency it adds that its driver does not report, in ms. The operator's
   // part, which adds to board.json's (builtin), and is kept for a save. A sink is fed that much
@@ -92,6 +103,17 @@ class Devices {
   SyncDelay input_sync_delay(const std::string& id) const;
   // For a save: every capture device's operator sync delay ever set.
   std::map<std::string, float> input_sync_configs() const;
+
+  // A device's own volume (HwGain): its controls, the one in use and its level. A device with no
+  // ALSA card of its own (Bluetooth, a plugin) has none: hw_gain() is then {} and has_hw false.
+  HwGainInfo sink_hw_gain(unsigned slot, bool* has_hw = nullptr) const;
+  enum class HwSet { Ok, NoDevice, Unavailable, NoControl, Failed };
+  // Picks the control and/or sets the level of device `id`'s own capture or playback volume. Runs
+  // on the caller's thread, outside every lock of Devices: a USB control can take a while.
+  HwSet set_input_hw_gain(const std::string& id, const HwGainRequest& r, std::string* err);
+  HwSet set_sink_hw_gain(const std::string& id, const HwGainRequest& r, std::string* err);
+  // For a save: every capture device's own volume, bound ones as they are now.
+  std::map<std::string, HwGainLevel> input_hw_gain_configs() const;
   void stop();
 
   struct Sink {
@@ -114,6 +136,8 @@ class Devices {
     bool present = false;
     DeviceInputStatus status;
     SyncDelay sync;
+    bool has_hw = false;  // it has an ALSA card whose controls hw_gain is about
+    HwGainInfo hw_gain;
   };
   // The bound device inputs, in column order.
   std::vector<Source> sources() const;
@@ -132,6 +156,7 @@ class Devices {
     unsigned first = 0;
     bool present = false;
     std::unique_ptr<DeviceInput> in;
+    std::unique_ptr<HwGain> hw;  // its card's capture volume; none without a card
   };
 
   // A device named on the command line.
@@ -155,6 +180,8 @@ class Devices {
   AudioEngine& engine_;
   const Board& board_;
   const std::string engine_card_;  // card id; "" for none
+  const bool hw_gain_restore_;
+  std::function<std::unique_ptr<MixerBackend>()> mixer_factory_ = make_alsa_mixer;
   std::vector<Extra> extra_;
   std::vector<SinkDevice> fixed_;  // under m_ once started
 
@@ -166,7 +193,19 @@ class Devices {
   std::array<bool, kMaxInputs> column_used_{};
   std::map<std::string, SinkConfig> saved_;
   std::map<std::string, float> input_sync_;
+  // A bound slot's card's playback volume, made with the slot and never freed before ~Devices, so
+  // a pointer taken under m_ stays good once it is released. None without a card.
+  std::array<std::unique_ptr<HwGain>, kMaxSinks> sink_hw_;
+  // config.json's capture volumes; the bound devices' own are in their HwGain.
+  std::map<std::string, HwGainLevel> input_hw_gain_;
   std::vector<DeviceStatus> devices_;
+  // The HwGain of device `id` in one direction, or nullptr; *found: the device is bound. m_ held.
+  HwGain* input_hw_locked(const std::string& id, bool* found) const;
+  HwGain* sink_hw_locked(const std::string& id, bool* found) const;
+  // A HwGain for the card of `alsa`, or nullptr for a name that is no card's.
+  std::unique_ptr<HwGain> make_hw_gain(const std::string& who, const std::string& alsa,
+                                       MixerDir dir, std::optional<HwGainLevel> saved) const;
+  static HwSet hw_set(HwGain* hw, bool found, const HwGainRequest& r, std::string* err);
   // board.json's calibration plus the operator's, as engine frames. m_ held.
   int32_t sync_frames_locked(float builtin_ms, float ms) const;
 
