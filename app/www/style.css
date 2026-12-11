@@ -318,6 +318,7 @@ input:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .readout span { white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .readout .rt { text-align: right; }
+.readout .denoised { opacity: .45; }
 
 /* Every slider's value sits in a slot wide enough for its widest reading, so dragging one does
    not shuffle the text after it. */

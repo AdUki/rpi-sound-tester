@@ -3,6 +3,7 @@
 #include <httplib.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include "capture_export.h"
 #include "channel_layout.h"
 #include "constants.h"
+#include "denoiser.h"
 #include "genie.h"
 #include "genie_select.h"
 #include "genie_wait.h"
@@ -479,6 +481,7 @@ struct InputInfo {
   std::vector<std::string> names;  // config.json input_names
   std::vector<Devices::Source> sources;
   std::vector<NetChannelStatus> net;  // index = NET channel
+  std::array<uint8_t, kMaxInputs> denoise{};  // InputControl::denoise, as it was read
 
   const NetChannelStatus* net_status(unsigned i) const {
     if (!layout.is_net(i)) return nullptr;
@@ -505,7 +508,11 @@ struct InputInfo {
 
   // label, name, kind, and for a network input who is on it: the genie replies' header per input.
   json genie_json(unsigned i) const {
-    json j{{"label", label(i)}, {"name", name(i)}, {"kind", kind(i)}, {"net", nullptr}};
+    json j{{"label", label(i)},
+           {"name", name(i)},
+           {"kind", kind(i)},
+           {"denoise", denoise_name(denoise_level(i < kMaxInputs ? denoise[i] : 0))},
+           {"net", nullptr}};
     if (const NetChannelStatus* n = net_status(i)) {
       j["net"] = {{"channel", n->channel},
                   {"device", n->device},
@@ -803,6 +810,7 @@ void WebServer::install_routes() {
     }
     info.sources = d_.devices.sources();
     info.net = d_.net.status();
+    for (unsigned c = 0; c < kMaxInputs; ++c) info.denoise[c] = d_.ctl.inputs[c].denoise.load();
     return info;
   };
 
@@ -941,6 +949,9 @@ void WebServer::install_routes() {
           {"xruns", es.xruns},
           {"generation", es.generation},
           {"samples", es.samples},
+          {"block_us_max", es.block_us_max},
+          {"block_us_avg", es.block_us_avg},
+          {"block_budget_us", es.block_budget_us},
           {"last_error", es.last_error}}},
         {"system", sys_json},
         {"limits",
@@ -953,6 +964,9 @@ void WebServer::install_routes() {
           {"net_gain_max_db", kNetGainMaxDb},
           {"input_mute", true},
           {"input_denoise", true},
+          {"denoise_latency_ms", d_.engine.denoise_plan()->latency_ms()},
+          {"adc_denoise_max", kDenoiseAdcMax},
+          {"denoise_max", kDenoiseMaxColumns},
           {"telemetry_mask", true},
           {"listen_codecs",
            opus_rate_supported(es.rate) ? json::array({"pcm", "opus"}) : json::array({"pcm"})},
@@ -1030,8 +1044,11 @@ void WebServer::install_routes() {
         hz = j["mains_hz"].get<unsigned>();
         if (hz != 50 && hz != 60) return send_error(res, 400, "mains_hz must be 50 or 60");
       }
-      if (d != Denoise::Off && channels().is_net(ch))
-        return send_error(res, 400, "a network input is digital: it has no mains hum or room noise to remove");
+      // Check and store as one: two requests at once must not both pass the cap.
+      static std::mutex m;
+      std::lock_guard<std::mutex> lk(m);
+      if (const char* why = denoise_refusal(d_.ctl, ch, d))
+        return send_error(res, channels().is_net(ch) ? 400 : 409, why);
       d_.ctl.inputs[ch].denoise.store(pack_denoise(d, hz));
     }
     if (j.contains("gain_db")) {
@@ -1912,6 +1929,7 @@ void WebServer::install_routes() {
     if (a >= channels().total() || b >= channels().total())
       return send_error(res, 400, "channel out of range");
     // Each side's Denoise weighting, unless the caller turns it off for this one measurement.
+    // `denoise` toggles the analysis weighting only; the ring is denoised either way.
     const bool dn = j.value("denoise", true);
     const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
     const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;
@@ -2772,6 +2790,7 @@ void WebServer::install_routes() {
 
     const double c = 343.0;  // speed of sound, m/s
     // Each side's Denoise weighting (a microphone), unless denoise=0 turns it off for this call.
+    // `denoise` toggles the analysis weighting only; the ring is denoised either way.
     const bool dn = !req.has_param("denoise") || req.get_param_value("denoise") != "0";
     const float da = dn ? denoise_strength(d_.ctl.inputs[a]) : 0.0f;
     const float db = dn ? denoise_strength(d_.ctl.inputs[b]) : 0.0f;

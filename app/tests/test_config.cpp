@@ -8,8 +8,10 @@
 #include <sstream>
 #include <string>
 
+#include "channel_layout.h"
 #include "check.h"
 #include "control.h"
+#include "denoiser.h"
 
 using namespace st;
 
@@ -547,6 +549,48 @@ void test_inputs_follow_their_columns_when_the_net_count_changes() {
 
 }  // namespace
 
+// Denoise's spectral stage is capped: kDenoiseAdcMax analog columns (the audio thread's CPU) and
+// kDenoiseMaxColumns in all. A config asking for more gets the first ones in column order, and the
+// API's check (denoise_refusal) refuses a new one past the cap, but never re-setting one already
+// on, or Off.
+void test_denoise_cap() {
+  static_assert(kDenoiseAdcMax == 2, "this test turns on one analog column past the cap");
+  {
+    Config a;
+    for (unsigned c = 0; c < 3; ++c) a.inputs[c].denoise = "hard";
+    Control ctl;
+    a.apply_to(ctl, 96000);
+    CHECK(denoise_level(ctl.inputs[0].denoise.load()) == Denoise::Hard);
+    CHECK(denoise_level(ctl.inputs[1].denoise.load()) == Denoise::Hard);
+    CHECK(denoise_level(ctl.inputs[2].denoise.load()) == Denoise::Off);
+    CHECK(denoise_refusal(ctl, 2, Denoise::Soft) != nullptr);
+    CHECK(denoise_refusal(ctl, 1, Denoise::Medium) == nullptr);  // already on
+    CHECK(denoise_refusal(ctl, 2, Denoise::Off) == nullptr);
+    CHECK(denoise_refusal(ctl, channels().net_base(), Denoise::Soft) != nullptr);
+    CHECK(denoise_refusal(ctl, channels().net_base(), Denoise::Off) == nullptr);
+  }
+  {
+    // With device columns: two analog and seven device columns asked for, eight in all.
+    const ChannelLayout saved = channels();
+    ChannelLayout l = saved;
+    l.device = 8;
+    set_channels(l);
+    Config a;
+    a.inputs[0].denoise = "soft";
+    a.inputs[1].denoise = "soft";
+    for (unsigned c = 0; c < 7; ++c) a.inputs[l.device_base() + c].denoise = "medium";
+    Control ctl;
+    a.apply_to(ctl, 96000);
+    unsigned on = 0;
+    for (unsigned c = 0; c < l.total(); ++c) on += denoise_level(ctl.inputs[c].denoise.load()) != Denoise::Off;
+    CHECK_EQ(on, kDenoiseMaxColumns);
+    CHECK(denoise_level(ctl.inputs[l.device_base() + 5].denoise.load()) == Denoise::Medium);
+    CHECK(denoise_level(ctl.inputs[l.device_base() + 6].denoise.load()) == Denoise::Off);
+    CHECK(denoise_refusal(ctl, l.device_base() + 7, Denoise::Hard) != nullptr);
+    set_channels(saved);
+  }
+}
+
 int main() {
   test_json_round_trip();
   test_control_round_trip();
@@ -562,5 +606,6 @@ int main() {
   test_bluetooth_round_trip();
   test_capture_delay_follows_the_bluetooth_input_too();
   test_inputs_follow_their_columns_when_the_net_count_changes();
+  test_denoise_cap();
   return report("config");
 }

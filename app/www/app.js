@@ -860,12 +860,26 @@ function wireAllBox(grid) {
 
 // Denoise is for a microphone on an input (an analog input or a USB card; a network input is
 // digital and has neither). The hover text of its select says what each level does.
-const DENOISE_HELP = 'For a microphone. Soft: removes mains hum (50 Hz and harmonics, ~5 s to ' +
-  'settle) from this input everywhere: meters, scope, listen, sync. Medium: also, a delay ' +
-  'measurement (Scope, genie/sync) against this input ignores steady background noise (hiss, ' +
-  'fans), so a tick or music can be timed through a poor mic. Hard: suppresses steady noise ' +
-  'harder. Measure with tick or music, not the noise generator or a steady tone: those ' +
-  'are steady too. A steady tone on a mains harmonic (1 kHz) is notched out.';
+const DENOISE_HELP = 'For a microphone: takes steady noise (hiss, hum, fans, room tone) out of ' +
+  'this input as the tester reads it: meters, scope, spectrum, listen, recordings and delay ' +
+  'measurements. Soft 12 dB, Medium 20 dB, Hard 36 dB deep; speech loses about 1.5 to 3 dB, ' +
+  'music under 1 dB. Anything steady counts as noise: a steady tone or the noise generator fades ' +
+  'out within ~2 s, so read THD+N and tone with it off, and time with tick or music. An output ' +
+  'routed from an analog input plays it live, with only the mains hum removed. Medium and Hard ' +
+  'also weight steady noise out of delay measurements.';
+const DENOISE_DIM = 'Denoise removes steady tones from this input: THD+N and tone mean nothing ' +
+  'while it is on';
+
+// THD+N and the tone readout dimmed while the input's Denoise is on.
+function applyDenoiseDim(ch, level) {
+  const on = !!level && level !== 'off';
+  for (const id of ['tone' + ch, 'thd' + ch]) {
+    const el = $(id);
+    if (!el) continue;
+    el.classList.toggle('denoised', on);
+    el.title = on ? DENOISE_DIM : '';
+  }
+}
 
 function buildInputs() {
   loadInputEnabled();
@@ -920,9 +934,9 @@ function buildInputs() {
       ${hasDenoise && !isNetInput(i.ch) ? `<label title="${DENOISE_HELP}">Denoise
         <select id="idn${i.ch}">
           <option value="off">Off</option>
-          <option value="soft">Soft — mains hum</option>
-          <option value="medium">Medium — + steady noise in sync</option>
-          <option value="hard">Hard — stronger</option>
+          <option value="soft">Soft — 12 dB</option>
+          <option value="medium">Medium — 20 dB</option>
+          <option value="hard">Hard — 36 dB</option>
         </select></label>` : ''}
       <canvas class="mini" id="spec${i.ch}"></canvas>
     </div>`;
@@ -964,9 +978,15 @@ function buildInputs() {
         put(`/inputs/${c}`, {mute: e.target.checked}).catch(err => toast(err.message));
     }
     if ($('idn' + c)) {
-      $('idn' + c).value = i.denoise || 'off';
-      $('idn' + c).onchange = e =>
-        put(`/inputs/${c}`, {denoise: e.target.value}).catch(err => toast(err.message));
+      $('idn' + c).value = $('idn' + c).dataset.cur = i.denoise || 'off';
+      applyDenoiseDim(c, i.denoise);
+      // A refusal (409: too many denoised at once) puts the select back where it was.
+      $('idn' + c).onchange = e => {
+        const sel = e.target, prev = sel.dataset.cur || 'off', want = sel.value;
+        put(`/inputs/${c}`, {denoise: want})
+          .then(() => { sel.dataset.cur = want; applyDenoiseDim(c, want); })
+          .catch(err => { toast(err.message); sel.value = prev; });
+      };
     }
     if (!hasGain) return;
     setInputGainLabel(c, i.gain_db);
@@ -3980,6 +4000,8 @@ function syncInputLevels(inputs) {
     if (m && document.activeElement !== m && m.checked !== !!i.mute) m.checked = !!i.mute;
     const dn = $('idn' + i.ch);
     if (dn && i.denoise && document.activeElement !== dn && dn.value !== i.denoise) dn.value = i.denoise;
+    if (dn && i.denoise) dn.dataset.cur = i.denoise;
+    if (i.denoise) applyDenoiseDim(i.ch, i.denoise);
     applyInputBypass(i);  // after the two above, or restoring the label would undo what it says
   });
 }

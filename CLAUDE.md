@@ -53,12 +53,19 @@ Threads (wired in `app/src/main.cpp`, connected *before* the audio thread starts
   device-input ring columns. Unplugged USB keeps slot, columns, routing.
   - **DeviceInput** (`device_input.cpp`, per capture device): each frame goes to the ring index it
     was captured at (engine position minus driver-held frames) in per-channel `NetTimeline`s,
-    ASRC-trimmed; audio thread reads a capture delay behind, ≥ 150 ms while any is bound.
+    ASRC-trimmed; audio thread reads a capture delay behind, ≥ 150 ms + the denoiser's N while
+    any is bound.
   - **SinkOutput** (`sink_out.cpp`, per bound slot): reads a handoff ring the engine writes at the
     block's `n`, on the device clock with ASRC trim; never on the audio thread's path. Generators reach it
     early by its latency beyond the Octo's (`EngineCore` renders them ahead into `gen_hist_`), so
     every output plays a ping at once; its marker is where an OUT→IN loopback shows it. HDMI: CEA-861
     layouts (`sink_layout.h`); others: stereo and their own width.
+- **Denoise**: the mains comb (`EngineCore::hum_filter`) on the live path, then mic-radio's spectral
+  denoiser (`denoiser.cpp`, latency N = 42.7 ms, compensated) on the capture axis: ADC columns on the audio thread, read L ahead out of the capture
+  delay line (delay ≥ L while any runs; `kDenoiseAdcMax`); device columns on their DeviceInput
+  thread via `DevicePlacer`, written L back. Outputs routed from an ADC get only the comb.
+  `InputControl::level_step_db` (`add_level_step_db`): whoever moves a hardware capture volume
+  reports the step, so the noise estimate follows it.
 - **NetAudioServer** (`net_audio.cpp`): ALSA-plugin inputs. Packets carry their absolute play
   index; `NetTimeline` places them (it *is* the jitter buffer). Ring slots
   `[channels().net_base(), device_base())`, ordinary inputs elsewhere. `net_proto.h` is plain C

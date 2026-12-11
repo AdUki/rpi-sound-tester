@@ -10,8 +10,9 @@ Features:
 - **Inputs:** 6 Octo ADCs; 6 **network inputs** (any LAN Linux machine, via an ALSA plugin); USB
   capture (and the VIM3L's HDMI loopback) on plug-in. Listen in the browser, each channel to left,
   right, both or neither ear (shared ears mix). Level/peak meters, spectrum, THD+N, freezable
-  scope, up to +40 dB make-up gain. **Denoise** for a microphone: mains hum out (soft), and delay
-  measurements that ignore its steady noise (medium/hard).
+  scope, up to +40 dB make-up gain. **Denoise** for a microphone: steady noise (hiss, hum, fans)
+  out of everything the tester reads, 12/20/36 dB (soft/medium/hard); medium/hard also weight it
+  out of delay measurements.
 - **Outputs:** 8 Octo DACs, plus every other playback device as a runtime **sink**: HDMI (mono to
   7.1), the Pi's 3.5 mm jack, USB, Bluetooth speaker. Any input to any output; sine, white/pink
   noise, tick/bing/bong/buk pings, a looping melody. Sinks share the sample axis, so TV/AVR

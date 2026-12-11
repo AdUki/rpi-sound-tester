@@ -45,7 +45,10 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
   `analyze_seconds`, `ring_seconds`.
 - `engine` — `running`, `sim`, `backend` (`card` | `timer` | `simulator`), `device` (ALSA name),
   `rate`, `period`, `periods`, `format`, `capture_channels` (before the slot map), `xruns`,
-  `generation` (bumps on every xrun), `samples` (the sample counter), `last_error`.
+  `generation` (bumps on every xrun), `samples` (the sample counter), `last_error`,
+  `block_us_max` (the slowest block the audio thread processed in about the last 10 s, µs),
+  `block_us_avg` (the mean over the last whole 10 s), `block_budget_us` (`period`/`rate`: what a
+  block has before the next is due).
 - `system` — `cpu_pct`, `cpu_cores[]`, `temp_c`, `uptime_s`, `mem` {`total_kb`, `used_kb`,
   `available_kb`}, `throttle` {`available` (false off a Pi), `under_voltage`, `throttled`,
   `freq_capped`, `under_voltage_seen`, `throttled_seen` (both since the daemon started)},
@@ -61,6 +64,7 @@ Keys: `version`, `unix_ms`, `daemon_uptime_s`, `inputs`, `outputs`, `sinks`, `so
 | capture | `capture_max_frames`, `env_column_frames` (frames per envelope column), `pinned_mb` (locked for ring, snapshot, sinks) |
 | listening | `listen_codecs`, `listen_default_codec`, `listen_bitrate_kbps`, `listen_bitrate_min_kbps`, `listen_bitrate_max_kbps`, `opus_rate` |
 | network | `net_port`, `net_delay_ms`, `net_delay_min_ms`, `net_delay_max_ms` |
+| denoise | `denoise_latency_ms` (the spectral stage's, compensated: 42.7 at 48/96 kHz), `adc_denoise_max` (analog inputs denoised at once), `denoise_max` (all inputs) |
 | flags | `channel_map`, `sync_watch` (both false without an engine card), `bluetooth` (running), `restart` (`POST /api/system/restart` allowed); always true: `capture_config`, `input_mute`, `input_denoise`, `telemetry_mask`, `net`, `net_forget` |
 
 **Names** are set only in `config.json`. A network input without one takes its sender's (`thinkpad`,
@@ -82,10 +86,41 @@ ends; the stored gain is kept.
 
 `{"denoise": "medium", "mains_hz": 50}` — for a **microphone** on an ADC or device input (not a
 network one: 400). `off` | `soft` | `medium` | `hard`; `mains_hz` 50 (default) | 60, kept while off.
-- `soft` and up: a comb notch at the mains frequency removes the hum, its harmonics and DC before
-  the ring (everything sees it), ~0.3 Hz wide, ≤ +0.09 dB between notches; −40 dB ~5 s after it is
-  switched on. A steady tone on a mains harmonic (1 kHz, 3 kHz) goes with it (996.09375 Hz passes).
-  The bench's USB mics: hum −30 / −44 dBFS → −58.
+Takes steady noise (hiss, hum, fans, room tone) out of the input, in two stages from `soft` up:
+
+1. A comb notch at the mains frequency, on the **live** signal (zero latency: an output routed from
+   the input gets it too): the hum, its harmonics and DC, ~0.3 Hz wide, ≤ +0.09 dB between notches;
+   −40 dB ~5 s after it is switched on. A steady tone on a mains harmonic (1 kHz, 3 kHz) goes with it
+   (996.09375 Hz passes). The bench's USB mics: hum −30 / −44 dBFS → −58.
+2. A spectral denoiser (mic-radio's: STFT with ~23 Hz bins, a per-bin noise floor from the minimum
+   of the last ~2 s, a Wiener gain floored at the level's depth, smoothed across frequency and time)
+   on the **capture axis**: meters, scope, spectrum, listen, recordings, `capture/xcorr` and the
+   genie helpers all see it. Its latency (`limits.denoise_latency_ms`, 42.7 ms) is compensated: a
+   ring index is still one instant on every input.
+
+| level | depth | over-subtraction | steady hiss | speech | music |
+|---|---|---|---|---|---|
+| `soft` | 12 dB | 1.5 | −11 dB | −1.6 dB | −0.3 dB |
+| `medium` | 20 dB | 2.5 | −20 dB | −2.4 dB | −0.5 dB |
+| `hard` | 36 dB | 4 | −35 dB | −3.1 dB | −0.7 dB |
+
+(Hiss and speech: mic-radio's measurements; music: the melody generator, `test_denoiser`.)
+
+- **Anything steady is noise** to it: a sine or the noise generator fades out within ~2 s. THD+N and
+  `tone` (here and in `genie/sound`), `genie/wait` (a steady stimulus reads "stopped") and
+  `genie/watch`'s level-step, quiet-gap and residual events mean nothing on such an input. Time with
+  `tick` or music.
+- An output routed from an **analog** input plays it live and combed, not spectrally denoised; one
+  routed from a **device** input plays the ring's, fully denoised.
+- On an analog input it holds `capture_delay_ms` ≥ 42.7. When nothing else holds a delay (no network,
+  Bluetooth or device input), the first one on and the last one off move the capture axis: a
+  discontinuity (`generation` bumps), as for a change of `net.delay_ms`.
+- It fades in and out over 20 ms, reaches its depth in ~0.3 s, learns the noise floor over ~2 s, and
+  follows gain changes (`gain_db` here, or a hardware capture volume) without the noise swelling back.
+- At most `limits.adc_denoise_max` analog inputs (the audio thread's CPU) and `limits.denoise_max`
+  inputs in all at once: one more answers **409** (`at most 2 analog inputs can be denoised at once`).
+  Re-setting the level of one already on, or `off`, always works. A saved config past the caps loads
+  the first ones in input order.
 - `medium`, `hard`: also every delay measurement against the input (`capture/xcorr`, `genie/sync`)
   weights out steady noise first: per frequency, gain `max(0, 1 − k·median/mean)` over ~32–64
   segment spectra of the window, `k` 1.5 / 3 (zero-phase: no lag bias). Hiss, hum and fans drop
@@ -172,7 +207,8 @@ sinks. Each takes two adjacent device-input columns (one if mono, more if it can
 the daemon's life (a replug returns to the same inputs). An ASRC places each frame at the sample
 index it was captured at, so it lines up with the engine card to ~1 ms plus a device constant (ADC +
 USB latency; calibrate once). For that, while any device input is bound, the whole capture axis is
-delayed by `net.delay_ms`, at least 150 ms: inter-input measurements are unaffected and the ping log
+delayed by `net.delay_ms`, at least 192.7 ms (150 + the denoiser's 42.7, so a denoised device input
+keeps the same margin): inter-input measurements are unaffected and the ping log
 accounts for it, but a device input routed to an output is heard that much later.
 
 ### `GET /api/sources`
@@ -403,8 +439,9 @@ ping); a tone with only a few periods in the window reads ~1. A ringing ping (`b
 its onset inside the window.
 
 `denoise` (default true): each side's Denoise weighting (`medium`/`hard`, see `PUT /api/inputs`);
-false measures without it. The reply's `denoised` says whether any applied; `peak` is then the
-correlation of the weighted signals.
+false measures without it. It is the analysis weighting only: the ring itself stays denoised. The
+reply's `denoised` says whether any weighting applied; `peak` is then the correlation of the
+weighted signals.
 
 ## Genie helpers
 
@@ -417,13 +454,15 @@ correlation of the weighted signals.
 | Raw samples of these inputs | `GET /api/capture/wav` | at once |
 
 Common rules:
-- Inputs by the selector below; replies echo `label`, `name`, `kind`, `net` per input (report "NET
-  3", not a column) and place readings on the sample axis (`sample`, `start_sample`, `snapshot`) and,
+- Inputs by the selector below; replies echo `label`, `name`, `kind`, `denoise` (its level: a
+  denoised input has no steady tones, see `PUT /api/inputs`), `net` per input (report "NET 3", not a
+  column) and place readings on the sample axis (`sample`, `start_sample`, `snapshot`) and,
   for sound/wait/watch, the wall clock (`unix_ms`, `unix_ms_start`).
 - GET only (works from a browser). Examples use `B=http://soundtester`.
 - "Nothing found" is a **200** with `met: false` / `ok: false` and a `reason`: check it first.
 - **Capture delay**: audio enters the ring `capture_delay_ms` after it was heard — `GET /api/net`
-  `delay_ms` while network or Bluetooth input is on, ≥ 150 ms with a device input bound, else 0. A
+  `delay_ms` while network or Bluetooth input is on, ≥ 192.7 ms (150 + the denoiser's 42.7) with a
+  device input bound, ≥ 42.7 ms while an analog input's Denoise is on, else 0. A
   sender that just started reads `playing` that much later.
 
 ### Choosing inputs
@@ -460,7 +499,7 @@ on this board`). **404**: no connected sender matches, or no member `stream_inde
 {"sample": 1488896, "unix_ms": 1763560000123, "threshold_db": -60.0, "min_rms_db": -60.0,
  "resolved": {…},
  "channels": [{"ch": 20, "label": "NET 15", "name": "pipewire · heston120-501e2d676be9 (1/2)",
-               "kind": "net",
+               "kind": "net", "denoise": "off",
                "net": {"channel": 14, "device": "heston120-501e2d676be9",
                        "last_device": "heston120-501e2d676be9", "stream": "pipewire",
                        "stream_index": 1, "stream_count": 2, "state": "streaming"},
@@ -674,7 +713,8 @@ stream_index}` (last three null on analog inputs) and `resolved`.
 
 `since=<sample>` / `since_ms_ago=<ms>` — only markers/windows from then on (echoed as `since`).
 A side with Denoise `medium`/`hard` (a microphone) is weighted as in `capture/xcorr`; `denoise=0`
-measures without it; `denoised` in the reply says whether it applied.
+measures without that weighting (the ring stays denoised); `denoised` in the reply says whether the
+weighting applied.
 Snapshot: uses the current freeze if frozen (left frozen), else freezes, measures, resumes
 (`frozen`). It is the Analyze buffer (`capture/config`, 10 s) ending now, `delay_ms` behind a
 sender's wire.

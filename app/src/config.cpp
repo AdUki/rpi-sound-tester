@@ -16,6 +16,7 @@
 
 #include "alsa_devices.h"
 #include "channel_layout.h"
+#include "denoiser.h"
 #include "util/log.h"
 
 using json = nlohmann::json;
@@ -278,9 +279,18 @@ void Config::apply_to(Control& ctl, unsigned rate) const {
     ctl.inputs[i].gain_db.store(
         std::clamp(inputs[i].gain_db, channels().gain_min_db(i), channels().gain_max_db(i)));
     ctl.inputs[i].mute.store(inputs[i].mute);
-    // A network channel is digital: no mains to hum, nothing for Denoise to do.
+    ctl.inputs[i].denoise.store(pack_denoise(Denoise::Off, inputs[i].mains_hz));
+  }
+  // Denoise in column order, each against those already on: a network channel is digital (no
+  // mains to hum, nothing for Denoise to do), and past the caps (denoise_refusal) the rest stay off.
+  for (unsigned i = 0; i < kMaxInputs; ++i) {
     Denoise d = Denoise::Off;
-    if (!parse_denoise(inputs[i].denoise, &d) || channels().is_net(i)) d = Denoise::Off;
+    if (!parse_denoise(inputs[i].denoise, &d)) d = Denoise::Off;
+    if (const char* why = denoise_refusal(ctl, i, d)) {
+      if (!channels().is_net(i))
+        LOG_WARN("input {}: Denoise {} not applied: {}", i + 1, inputs[i].denoise, why);
+      d = Denoise::Off;
+    }
     ctl.inputs[i].denoise.store(pack_denoise(d, inputs[i].mains_hz));
   }
 
