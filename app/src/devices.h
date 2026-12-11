@@ -151,6 +151,17 @@ class Devices {
   static constexpr unsigned kScanIntervalMs = 2000;
 
  private:
+  // A device's volume for the scan to look at outside m_; columns 0 for a sink.
+  struct HwJob {
+    HwGain* hw;
+    bool present;
+    unsigned first, columns;
+  };
+  // A capture volume that moved by a known dB tells each of the input's columns
+  // (InputControl::level_step_db), so its Denoise keeps its noise estimate.
+  void note_level_step(const HwGainInfo& before, const HwGainInfo& after, unsigned first,
+                       unsigned columns);
+
   struct Input {
     std::string id, label;
     unsigned first = 0;

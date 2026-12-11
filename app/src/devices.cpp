@@ -1,9 +1,8 @@
 #include "devices.h"
 
-#include <cmath>
-
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "audio_engine.h"
 #include "channel_layout.h"
@@ -254,7 +253,7 @@ void Devices::scan() {
 
   // Each device's own volume is looked at once the tables are up to date, outside m_: a USB
   // control can take a while to answer, and the web server reads the tables meanwhile.
-  std::vector<std::pair<HwGain*, bool>> hw_jobs;
+  std::vector<HwJob> hw_jobs;
   {
     std::lock_guard<std::mutex> lk(m_);
     for (const SinkDevice& d : fresh_sinks) {
@@ -346,11 +345,29 @@ void Devices::scan() {
                seen_input[i] ? "is back" : "is gone");
     }
     for (const Input& in : inputs_)
-      if (in.hw) hw_jobs.emplace_back(in.hw.get(), in.present);
+      if (in.hw) hw_jobs.push_back({in.hw.get(), in.present, in.first, in.in->channels()});
     for (unsigned s = 0; s < kMaxSinks; ++s)
-      if (used_[s] && sink_hw_[s]) hw_jobs.emplace_back(sink_hw_[s].get(), bound_[s].present);
+      if (used_[s] && sink_hw_[s]) hw_jobs.push_back({sink_hw_[s].get(), bound_[s].present, 0, 0});
   }
-  for (const auto& [hw, present] : hw_jobs) hw->service(present);
+  for (const HwJob& j : hw_jobs) {
+    // A capture volume moved elsewhere (alsamixer) steps the input's level like a PUT does.
+    const HwGainInfo before = j.columns ? j.hw->info() : HwGainInfo{};
+    j.hw->service(j.present);
+    if (j.columns) note_level_step(before, j.hw->info(), j.first, j.columns);
+  }
+}
+
+void Devices::note_level_step(const HwGainInfo& before, const HwGainInfo& after, unsigned first,
+                              unsigned columns) {
+  // Only a dB control says how far the level moved; a percent one, a new pick or a (un)mute leaves
+  // the denoiser to find the new noise floor on its own (~2 s).
+  if (!before.available || !after.available || before.control != after.control ||
+      before.unit != "dB" || after.unit != "dB" || before.muted || after.muted)
+    return;
+  const float db = after.value - before.value;
+  if (std::fabs(db) < 0.01f) return;
+  for (unsigned c = first; c < first + columns && c < kMaxInputs; ++c)
+    add_level_step_db(ctl_.inputs[c], db);
 }
 
 void Devices::bind_sink_locked(unsigned slot, const SinkDevice& d) {
@@ -493,11 +510,20 @@ Devices::HwSet Devices::set_input_hw_gain(const std::string& id, const HwGainReq
                                           std::string* err) {
   bool found = false;
   HwGain* hw;
+  unsigned first = 0, columns = 0;
   {
     std::lock_guard<std::mutex> lk(m_);
     hw = input_hw_locked(id, &found);
+    for (const Input& in : inputs_)
+      if (in.id == id) {
+        first = in.first;
+        columns = in.in->channels();
+      }
   }
-  return hw_set(hw, found, r, err);
+  const HwGainInfo before = hw ? hw->info() : HwGainInfo{};
+  const HwSet set = hw_set(hw, found, r, err);
+  if (set == HwSet::Ok) note_level_step(before, hw->info(), first, columns);
+  return set;
 }
 
 Devices::HwSet Devices::set_sink_hw_gain(const std::string& id, const HwGainRequest& r,

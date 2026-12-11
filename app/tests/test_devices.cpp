@@ -61,7 +61,12 @@ void test_one_device_both_directions() {
   r.has_value = true;
   r.value = 20.0f;
   std::string err;
+  const unsigned col = channels().device_base();
+  CHECK_NEAR(ctl.inputs[col].level_step_db.load(), 0.0, 1e-6);
   CHECK(d.set_input_hw_gain("Fake,0", r, &err) == Devices::HwSet::Ok);
+  // 12 -> 20 dB on the card: each of the device's columns hears of it, for its Denoise.
+  CHECK_NEAR(ctl.inputs[col].level_step_db.load(), 8.0, 0.01);
+  CHECK_NEAR(ctl.inputs[col + 1].level_step_db.load(), 8.0, 0.01);
   r.value = -20.0f;
   CHECK(d.set_sink_hw_gain("Fake,0", r, &err) == Devices::HwSet::Ok);
   CHECK(d.set_sink_hw_gain("nope", r, &err) == Devices::HwSet::NoDevice);
