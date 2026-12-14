@@ -173,9 +173,13 @@ typedef struct {
 
 /* ---- helpers -------------------------------------------------------------------------- */
 
+/* The output's sample clock, what a card's crystal is to it: RAW, because CLOCK_MONOTONIC is what
+ * NTP slews, by up to 500 ppm while it walks an offset in after boot, and a player keeping time
+ * against it would see a crystal hundreds of ppm off. The timer only wakes us and may stay on
+ * CLOCK_MONOTONIC: no frame count is ever taken from it. */
 static uint64_t mono_ns(void) {
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
