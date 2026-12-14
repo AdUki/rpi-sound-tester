@@ -313,6 +313,11 @@ struct Control {
   // latency while an analog input's Denoise runs. Written by the audio thread only; a device
   // input's thread reads it to know where the ring will read its frames.
   std::atomic<uint32_t> capture_delay{0};
+  // How long before the anchor's time the card captured the anchor's index, in frames, averaged:
+  // a block and what the driver holds behind it. Network audio is placed this much past the
+  // anchor's estimate, so that it lands where local capture of the same instant does. Audio thread
+  // writes, the network sessions read.
+  std::atomic<uint32_t> capture_lag{0};
 
   Control() {
     for (unsigned i = 0; i < kInputs; ++i) input_map[i].store(static_cast<uint8_t>(i));

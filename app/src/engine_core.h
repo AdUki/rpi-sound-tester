@@ -33,6 +33,8 @@ class EngineCore {
 
   // Wired in by main() before the engine starts: the core reads its network channels each block.
   void set_net(NetAudioServer* net) { net_.store(net, std::memory_order_relaxed); }
+  // The backend's capture_lag() for the block about to be processed; 0 is "unknown" and kept out.
+  void note_capture_lag(uint32_t frames);
   // The ring sink slot `slot`'s channels are handed over through: before start(), or from any
   // thread while the engine runs, once, when a device is found for the slot. From the next block
   // on it is written every block at the block's n, its sink on or off, so its counter is the
@@ -99,6 +101,7 @@ class EngineCore {
   float take_adc_steps(unsigned c, uint64_t n, size_t frames);
 
   Control& ctl_;
+  double capture_lag_avg_ = 0.0;
   RingBuffer& ring_;
   Clock& clock_;
   const unsigned rate_;

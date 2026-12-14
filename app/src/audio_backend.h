@@ -75,6 +75,10 @@ class AudioBackend {
   // stream: the engine closes the device and opens it again.
   virtual bool recover(int err) = 0;
   virtual BackendShape shape() const = 0;
+  // How long before the last read_block() returned its block's first frame was captured, in
+  // frames: the block itself and whatever the card had already captured behind it. 0 when nothing
+  // is captured, or nothing is known about it.
+  virtual uint32_t capture_lag() const { return 0; }
 
   // The engine's last error, as /api/state reports it: set by the backend while it opens or
   // recovers the device and by the engine around it, both on the audio thread, and read by web
@@ -128,6 +132,7 @@ class AlsaLinkedBackend final : public AudioBackend {
   long write_block(uint64_t n, const float* out8, size_t frames) override;
   bool recover(int err) override;
   BackendShape shape() const override;
+  uint32_t capture_lag() const override { return capture_lag_; }
 
  private:
   bool open_alsa();
@@ -148,6 +153,7 @@ class AlsaLinkedBackend final : public AudioBackend {
   SlotMaps maps_{};
   std::vector<int32_t> raw_in_;
   std::vector<int32_t> raw_out_;
+  uint32_t capture_lag_ = 0;
 };
 
 // Blocks paced by a clock rather than by a device: the engine of a board with no engine card,

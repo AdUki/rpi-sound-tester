@@ -830,7 +830,8 @@ ordinary input. Playback into the tester only. Bluetooth input lands here too (`
 Each packet carries its offset in the sender's stream. The tester anchors a stream at its first
 packet plus the **alignment delay** (`delay_ms`, default 1000) and holds local capture back by the
 same delay, so a ring index is one instant on every channel and network-vs-analog delays are true
-path delays. The delay is active while network or Bluetooth input is enabled, else 0. Each stream
+path delays: a stream is placed against the card's capture position, the playout counter plus
+`capture_lag_frames`. The delay is active while network or Bluetooth input is enabled, else 0. Each stream
 passes an ASRC whose ratio is trimmed to hold it `delay_ms` ahead of playout (clock drift and sender
 rate, no step corrections, no work on the sender). `lead_frames` (averaged over a couple of seconds,
 against an interpolated playout position) should sit within a fraction of a ms of
@@ -843,7 +844,7 @@ Ring slots are permanent; `active` turns true on first use and stays until `DELE
 ### `GET /api/net`
 ```json
 {"enabled": true, "listening": true, "port": 4010, "delay_ms": 1000,
- "delay_frames": 96000, "forget_after_min": 30, "rate": 96000, "n_now": 1466240,
+ "delay_frames": 96000, "capture_lag_frames": 1100, "forget_after_min": 30, "rate": 96000, "n_now": 1466240,
  "unix_ms": 1795077781797, "lead_seconds": 1.0, "error": "", "inputs": 6, "inputs_configured": 6, "inputs_max": 10,
  "channels": [{"channel": 0, "input": 6, "connected": true, "connects": 1,
                "connected_since_ms": 1795077760533, "peer": "192.168.1.7:41154",
@@ -858,6 +859,9 @@ Ring slots are permanent; `active` turns true on first use and stays until `DELE
                "lead_frames": 96012, "lead_valid": true, "target_lead_frames": 96000,
                "lead_error_ms": 0.125, "peak": 0.79, "peak_db": -1.94}]}
 ```
+`capture_lag_frames` — how long before the playout position reaches an index the card captured
+it (a block plus what the driver holds behind it, averaged; 0 without a card). Network audio is
+placed this much past the playout position, where an analog input hearing the same instant lands.
 `?connected=1|0` filters (other values: 400). `unix_ms` pairs with `n_now`. `inputs` — running count,
 `inputs_configured` — next start's. Per channel:
 - `input` — the index for routing/measuring. `name` — sender's hostname; `host` — its address resolved to a name (when possible);

@@ -322,6 +322,8 @@ void AlsaLinkedBackend::init_mixer() {
 long AlsaLinkedBackend::read_block(uint64_t, float* in_all) {
   const snd_pcm_sframes_t got = snd_pcm_readi(capture_, raw_in_.data(), opt_.period);
   if (got < 0) return got;
+  const snd_pcm_sframes_t behind = snd_pcm_avail(capture_);
+  capture_lag_ = static_cast<uint32_t>(got + (behind > 0 ? behind : 0));
 
   // Snapshot the channel maps once per block; loading an atomic per sample would keep the
   // conversion loops scalar. The write that follows plays through the same snapshot.

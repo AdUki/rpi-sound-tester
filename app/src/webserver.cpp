@@ -1659,6 +1659,7 @@ json WebServer::net_state_json() {
               {"port", d_.net.port()},
               {"delay_ms", d_.ctl.net.delay_ms.load()},
               {"delay_frames", d_.ctl.net.delay_frames.load()},
+              {"capture_lag_frames", d_.ctl.capture_lag.load()},
               {"forget_after_min", d_.ctl.net.forget_after_min.load()},
               {"inputs", d_.net.count()},
               {"inputs_configured", d_.ctl.net.inputs.load()},

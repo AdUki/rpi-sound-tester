@@ -100,6 +100,7 @@ bool AudioEngine::run_block() {
     return recover(static_cast<int>(got));
   }
   const size_t frames = static_cast<size_t>(got);
+  core_.note_capture_lag(backend_->capture_lag());
 
   const uint64_t t0 = mono_ns();
   core_.process_block(n, frames, in, out8);

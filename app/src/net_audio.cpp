@@ -913,7 +913,11 @@ void NetAudioServer::Feed::push(const float* il, size_t frames, bool jumped) {
   // finishes a block, so measuring against it quantises the error by up to a whole period — noise
   // worth half the trim's authority, and none of it drift.
   const uint64_t reader_now = srv_.ctl_.anchor.estimate(srv_.clock_.now_ns(), srv_.rate_);
-  const uint64_t reader_pos = reader_now ? reader_now : reader;
+  // The anchor is stamped when a block is processed, and the card captured that block's first
+  // frame a block and the driver's backlog earlier. Placed against the anchor alone, a packet
+  // lands that much earlier than an analog input that heard the same instant.
+  const uint64_t reader_pos =
+      (reader_now ? reader_now : reader) + srv_.ctl_.capture_lag.load(std::memory_order_relaxed);
 
   // Too far out to walk back: at the trim's authority a quarter second would take two minutes,
   // and being wrong for two minutes is worse than one discontinuity now. Judged on the filtered
@@ -1002,7 +1006,7 @@ void NetAudioServer::Feed::distribute(const float* src, size_t frames, uint64_t 
 
 // What the device knows and the sender cannot: where its audio actually landed relative to
 // playout. Nothing on the far end steers anything with it — the device disciplines its own
-// converter — but snd_pcm_delay() needs it to tell an application the truth.
+// converter. Not a delay either: local capture is held back by the same amount.
 bool NetAudioServer::Session::status() {
   if (base < 0) return true;
   NetAudioServer::Channel& c = *srv.chans_[base];

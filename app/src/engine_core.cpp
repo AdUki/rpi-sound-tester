@@ -176,6 +176,13 @@ void EngineCore::hum_filter(unsigned c, float* col, size_t stride, size_t frames
   }
 }
 
+void EngineCore::note_capture_lag(uint32_t frames) {
+  if (frames == 0) return;
+  // The wake-up jitter moves a single reading by a fraction of a period; a sender wants the mean.
+  capture_lag_avg_ = capture_lag_avg_ == 0.0 ? frames : capture_lag_avg_ + (frames - capture_lag_avg_) / 64.0;
+  ctl_.capture_lag.store(static_cast<uint32_t>(capture_lag_avg_ + 0.5), std::memory_order_relaxed);
+}
+
 void EngineCore::process_block(uint64_t n, size_t frames, float* in_all, float* out8) {
   // Publish where the sample counter is right now, so a network client can aim a packet at an
   // absolute index. This is the only place the card's clock is tied to CLOCK_MONOTONIC (clock_,
