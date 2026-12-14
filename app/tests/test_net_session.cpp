@@ -595,6 +595,34 @@ void test_a_feed_lands_the_capture_lag_later() {
   CHECK(!feed.behind());
 }
 
+// A message is placed by when it started to arrive: one whose last byte took 10 ms longer lands
+// where it would have without them.
+void test_a_feed_is_placed_by_when_its_message_started_to_arrive() {
+  Control ctl;
+  ManualClock clock;
+  NetAudioServer net(ctl, kRate, kTestPeriod, clock);
+  constexpr uint64_t kN = 1000000;
+  constexpr uint32_t kDelay = 96000;
+  ctl.net.delay_frames.store(kDelay);
+  const uint64_t heard = clock.now_ns();
+  ctl.anchor.publish(kN, heard);
+  std::vector<float> live(1024 * channels().total()), ring(1024 * channels().total());
+  net.read_block(kN, 1024, kDelay, live.data(), ring.data());
+
+  const int base = net.claim_channels(ST_HELLO_ANY_CHANNEL, "10.0.0.1", 1);
+  NetAudioServer::Feed feed(net);
+  std::string err;
+  CHECK(feed.configure(base, 1, static_cast<unsigned>(kRate), &err));
+  std::vector<float> il(4096, 0.25f);
+  clock.advance(10000000);  // the last byte, 960 frames later
+  feed.push(il.data(), 4096, false, heard);
+
+  const auto st = net.status();
+  CHECK(st[0].frames_received > 0);
+  CHECK(st[0].write_end >= kN + kDelay + st[0].frames_received);
+  CHECK(st[0].write_end < kN + kDelay + st[0].frames_received + 960);
+}
+
 // underruns: a run that runs dry while it is streaming, judged once per run so both halves of a
 // pair always agree, with underrun_events counting where each dry spell starts. A sender that
 // simply stops (pause, a PCM held open and silent) adds nothing.
@@ -1117,6 +1145,7 @@ int main() {
   test_a_channel_reports_its_connection_and_last_audio();
   test_a_channel_is_only_in_use_once_it_has_been();
   test_a_feed_lands_the_capture_lag_later();
+  test_a_feed_is_placed_by_when_its_message_started_to_arrive();
   test_a_free_channel_can_be_forgotten();
   test_a_long_free_channel_is_forgotten();
   test_a_mixer_follows_its_sender_onto_the_whole_run();
