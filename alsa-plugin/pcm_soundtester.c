@@ -280,15 +280,16 @@ static int flush_pcm(st_pcm_t *st) {
 }
 
 /* Copies released frames out of the ring at once, since the application may overwrite them from
- * now on, and sends them when the burst is complete. The very first frames of a stream go straight
- * away: the device anchors the stream where its first packet lands. */
+ * now on, and sends them when the burst is complete. The first burst of a stream too: the device
+ * anchors the stream where its first packet lands and keeps every later one where it lands, so a
+ * shorter first packet would set an anchor the stream then spends seconds trimming away from. */
 static int queue_pcm(st_pcm_t *st, const uint8_t *src, unsigned int frames) {
   const size_t frame_bytes = (size_t)st->sample_bytes * (size_t)st->channels;
   if (st->tx_frames == 0) st->tx_pos = st->sent_pcm;
   memcpy(st->tx + ST_NET_HEADER_BYTES + ST_AUDIO_FIXED + (size_t)st->tx_frames * frame_bytes, src,
          (size_t)frames * frame_bytes);
   st->tx_frames += frames;
-  if (st->tx_pos == 0 || st->tx_frames >= st->burst_frames) return flush_pcm(st);
+  if (st->tx_frames >= st->burst_frames) return flush_pcm(st);
   return 0;
 }
 
