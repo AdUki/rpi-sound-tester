@@ -814,7 +814,7 @@ bool NetAudioServer::Session::codec_init(const uint8_t* p, uint32_t len) {
   return true;
 }
 
-bool NetAudioServer::Session::audio(const uint8_t* p, uint32_t len) {
+bool NetAudioServer::Session::audio(const uint8_t* p, uint32_t len, uint64_t heard_ns) {
   if (len < ST_AUDIO_FIXED) return false;
   const uint64_t pos = st_get_u64(p + ST_AUDIO_O_POS);
   const uint32_t frames = st_get_u32(p + ST_AUDIO_O_FRAMES);
@@ -859,7 +859,7 @@ bool NetAudioServer::Session::audio(const uint8_t* p, uint32_t len) {
              static_cast<int64_t>(pos) - static_cast<int64_t>(expect_pos));
   }
   expect_pos = pos + frames;
-  feed.push(in_il.data(), in_frames, sender_jumped);
+  feed.push(in_il.data(), in_frames, sender_jumped, heard_ns);
 
   // Report on a fixed cadence. Audio packets arrive every few milliseconds, so hanging the
   // timer off them is both simple and reliable — no extra thread, and it stops on its own the
@@ -898,9 +898,10 @@ bool NetAudioServer::Feed::behind() const {
   return reader != 0 && out_next_ < reader + srv_.guard_frames_;
 }
 
-void NetAudioServer::Feed::push(const float* il, size_t frames, bool jumped) {
+void NetAudioServer::Feed::push(const float* il, size_t frames, bool jumped, uint64_t heard_ns) {
   if (base_ < 0 || channels_ == 0 || frames == 0) return;
   const uint64_t arrived = srv_.clock_.now_ns();
+  if (heard_ns == 0 || heard_ns > arrived) heard_ns = arrived;
   for (unsigned i = 0; i < channels_; ++i)
     srv_.chans_[static_cast<unsigned>(base_) + i]->last_audio_ns.store(
         arrived, std::memory_order_relaxed);
@@ -912,7 +913,7 @@ void NetAudioServer::Feed::push(const float* il, size_t frames, bool jumped) {
   // An INTERPOLATED reader position, not the raw one. reader_n_ only moves when the audio thread
   // finishes a block, so measuring against it quantises the error by up to a whole period — noise
   // worth half the trim's authority, and none of it drift.
-  const uint64_t reader_now = srv_.ctl_.anchor.estimate(srv_.clock_.now_ns(), srv_.rate_);
+  const uint64_t reader_now = srv_.ctl_.anchor.estimate(heard_ns, srv_.rate_);
   // The anchor is stamped when a block is processed, and the card captured that block's first
   // frame a block and the driver's backlog earlier. Placed against the anchor alone, a packet
   // lands that much earlier than an analog input that heard the same instant.
@@ -1063,6 +1064,11 @@ void NetAudioServer::serve(int fd, sockaddr_in addr, int port_channel) {
 
     uint8_t hdr[ST_NET_HEADER_BYTES];
     if (!read_exact(fd, hdr, sizeof(hdr), running_)) break;
+    // A message is placed by when it started to arrive, not when its last byte did: a sender
+    // knows when it sent a message, but not how long the slowest hop takes to carry it, 1.2 ms
+    // for a 40 ms stereo S32 burst on 100 Mbit/s and more on Wi-Fi. The thread waits in poll()
+    // between messages, so the header's read is the first segment's arrival.
+    const uint64_t heard_ns = clock_.now_ns();
     const uint8_t type = st_header_type(hdr);
     const uint32_t len = st_header_len(hdr);
     if (len > ST_NET_MAX_PAYLOAD) {
@@ -1103,7 +1109,7 @@ void NetAudioServer::serve(int fd, sockaddr_in addr, int port_channel) {
     } else if (type == ST_MSG_CODEC_INIT) {
       if (!s.codec_init(p, len)) break;
     } else if (type == ST_MSG_AUDIO) {
-      if (!s.audio(p, len)) break;
+      if (!s.audio(p, len, heard_ns)) break;
     } else if (type == ST_MSG_BYE) {
       break;
     }

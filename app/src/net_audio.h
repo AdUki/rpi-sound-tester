@@ -238,8 +238,9 @@ class NetAudioServer {
     // How the log names this sender.
     void set_who(std::string who) { who_ = std::move(who); }
     // Converts `frames` interleaved frames and writes them after the previous push. `jumped` says
-    // the source skipped, so the stream is re-anchored rather than continued.
-    void push(const float* il, size_t frames, bool jumped);
+    // the source skipped, so the stream is re-anchored rather than continued. `heard_ns` is when
+    // their first frame reached this device, on its clock; 0 means now.
+    void push(const float* il, size_t frames, bool jumped, uint64_t heard_ns = 0);
     // True once the stream has fallen so far behind its own playout that what it writes next
     // would land after its slot: the source paused, or stalled longer than the alignment delay.
     // A source that can tell a pause from jitter re-anchors on this rather than wait for the lead
@@ -323,7 +324,7 @@ class NetAudioServer {
     bool hello(const uint8_t* p, uint32_t len, const sockaddr_in& addr);
     bool format(const uint8_t* p, uint32_t len);
     bool codec_init(const uint8_t* p, uint32_t len);
-    bool audio(const uint8_t* p, uint32_t len);
+    bool audio(const uint8_t* p, uint32_t len, uint64_t heard_ns);
     bool status();
     // A HELLO_ACK saying `code`; ST_HELLO_OK also carries the run that was claimed.
     bool send_ack(uint32_t code);

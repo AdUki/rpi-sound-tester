@@ -31,7 +31,7 @@ struct NetTestAccess {
 
   static bool format(Session& s, const uint8_t* p, uint32_t len) { return s.format(p, len); }
   static bool audio(Session& s, const std::vector<uint8_t>& p) {
-    return s.audio(p.data(), static_cast<uint32_t>(p.size()));
+    return s.audio(p.data(), static_cast<uint32_t>(p.size()), 0);
   }
   static void distribute(Session& s, const float* src, size_t frames, uint64_t at, uint64_t reader,
                          uint64_t max_lead) {

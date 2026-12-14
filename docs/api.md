@@ -831,8 +831,9 @@ Each packet carries its offset in the sender's stream. The tester anchors a stre
 packet plus the **alignment delay** (`delay_ms`, default 1000) and holds local capture back by the
 same delay, so a ring index is one instant on every channel and network-vs-analog delays are true
 path delays: a stream is placed against the card's capture position, the playout counter plus
-`capture_lag_frames`. The delay is active while network or Bluetooth input is enabled, else 0. Each stream
-passes an ASRC whose ratio is trimmed to hold it `delay_ms` ahead of playout (clock drift and sender
+`capture_lag_frames`, at the moment each packet started to arrive (its header), so the time the
+packet itself takes on the wire is not part of the delay. The delay is active while network or
+Bluetooth input is enabled, else 0. Each stream passes an ASRC whose ratio is trimmed to hold it `delay_ms` ahead of playout (clock drift and sender
 rate, no step corrections, no work on the sender). `lead_frames` (averaged over a couple of seconds,
 against an interpolated playout position) should sit within a fraction of a ms of
 `target_lead_frames`. A stream more than 250 ms off is re-anchored (`resyncs`); a climbing count means
