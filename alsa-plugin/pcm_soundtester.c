@@ -19,6 +19,14 @@
 
 #include <alsa/asoundlib.h>
 #include <alsa/pcm_external.h>
+
+#if SND_LIB_VERSION < 0x010107
+/* snd_pcm_ioplug_avail() came with alsa-lib 1.1.7, hw_avail is buffer_size minus it */
+static snd_pcm_uframes_t snd_pcm_ioplug_avail(const snd_pcm_ioplug_t *io, snd_pcm_uframes_t hw_ptr,
+                                              snd_pcm_uframes_t appl_ptr) {
+  return io->buffer_size - snd_pcm_ioplug_hw_avail(io, hw_ptr, appl_ptr);
+}
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
