@@ -606,6 +606,26 @@ static void note_send_late(st_pcm_t *st, double late) {
   }
 }
 
+/* Moves the timer's ticks so that one lands when the burst now filling completes. The ticks are
+ * what wake a writer blocked in poll(), and a burst goes out from the first call after its last
+ * frame is released: on a fixed grid of ticks the completion slides along it as soon as the rate is
+ * trimmed, and with it how late each burst leaves, by up to a whole tick. A player that keeps time
+ * by snd_pcm_delay() then chases a delay that wanders by milliseconds. */
+static void align_ticks(st_pcm_t *st) {
+  const double left = (double)(st->burst_frames - st->tx_frames) - st->frac;
+  const double rate = (double)st->pcm_rate * st->drift_ratio;
+  if (left <= 0.0 || rate <= 0.0 || st->tick_ns == 0) return;
+  uint64_t first = (uint64_t)(left / rate * 1e9) % st->tick_ns;
+  if (first < 100000) first += st->tick_ns; /* a tick that close would come before the frame */
+  struct itimerspec its;
+  memset(&its, 0, sizeof(its));
+  its.it_interval.tv_sec = (time_t)(st->tick_ns / 1000000000ull);
+  its.it_interval.tv_nsec = (long)(st->tick_ns % 1000000000ull);
+  its.it_value.tv_sec = (time_t)(first / 1000000000ull);
+  its.it_value.tv_nsec = (long)(first % 1000000000ull);
+  timerfd_settime(st->timer_fd, 0, &its, NULL);
+}
+
 /* hw_ptr is a function of the monotonic clock and of nothing else — in particular not of anything
  * having polled us. Every callback that reports a position calls this first. */
 static void advance(st_pcm_t *st, uint64_t now) {
@@ -666,6 +686,7 @@ static void advance(st_pcm_t *st, uint64_t now) {
   }
 
   const snd_pcm_channel_area_t *a = st->areas;
+  int sent_burst = 0;
   while (want > 0) {
     /* Vorbis keeps its small steps: the encoder's output has to fit enc_buf. */
     const unsigned long most = st->encoding == ST_ENC_VORBIS || st->sk_fd < 0
@@ -684,13 +705,17 @@ static void advance(st_pcm_t *st, uint64_t now) {
       const int err = st->encoding == ST_ENC_VORBIS ? encode_and_send(st, src, chunk)
                                                     : queue_pcm(st, src, chunk);
       if (err < 0) link_drop(st);
-      else if (completes && !capped && !st->xrun) note_send_late(st, (double)(want - chunk) + st->frac);
+      else if (completes) {
+        sent_burst = 1;
+        if (!capped && !st->xrun) note_send_late(st, (double)(want - chunk) + st->frac);
+      }
     }
 
     st->sent_pcm += chunk;
     st->hw_ptr += chunk;
     want -= chunk;
   }
+  if (sent_burst && st->sk_fd >= 0) align_ticks(st);
 }
 
 /* ---- ioplug callbacks ------------------------------------------------------------------ */
