@@ -106,6 +106,12 @@ typedef struct {
   int mixer;       /* 0: the device leaves this stream's level alone (see `mixer` in the conf) */
   int delay;              /* snd_pcm_delay() counts the way to the device too (see `delay`) */
   double delay_offset_ms; /* added to that, for what this end cannot see */
+  /* A rate trim another control loop owns, as a card's PLL control: ppm = value x drift_mult. */
+  snd_ctl_t *drift_ctl;
+  snd_ctl_elem_value_t *drift_val;
+  double drift_mult;
+  double drift_ratio;     /* 1 + ppm / 1e6, read once a tick */
+  uint64_t drift_next_ns;
   int parked;        /* the device closed the idle link; reconnect when audio flows again */
   uint64_t instance; /* this open, across its reconnections: the HELLO's instance id */
 
@@ -624,8 +630,16 @@ static void advance(st_pcm_t *st, uint64_t now) {
   const int capped = dt > st->catchup_ns;
   if (capped) dt = st->catchup_ns;
 
-  /* Elapsed time in, frames out, at the application's own rate. */
-  double due = (double)dt * 1e-9 * (double)st->pcm_rate + st->frac;
+  /* Elapsed time in, frames out, at the application's own rate, trimmed as a card's PLL would
+   * trim its clock. */
+  if (st->drift_ctl && now >= st->drift_next_ns) {
+    st->drift_next_ns = now + st->tick_ns;
+    if (snd_ctl_elem_read(st->drift_ctl, st->drift_val) == 0) {
+      const long v = snd_ctl_elem_value_get_integer(st->drift_val, 0);
+      st->drift_ratio = 1.0 + (double)v * st->drift_mult / 1e6;
+    }
+  }
+  double due = (double)dt * 1e-9 * (double)st->pcm_rate * st->drift_ratio + st->frac;
   if (due < 0.0) due = 0.0;
   unsigned long want = (unsigned long)due;
   st->frac = due - (double)want;
@@ -854,6 +868,8 @@ static int st_close(snd_pcm_ioplug_t *io) {
   if (st->timer_fd >= 0) close(st->timer_fd);
   if (st->wake_fd >= 0) close(st->wake_fd);
   if (st->lock_fd >= 0) close(st->lock_fd);
+  if (st->drift_ctl) snd_ctl_close(st->drift_ctl);
+  if (st->drift_val) snd_ctl_elem_value_free(st->drift_val);
   free(st->host);
   free(st->stream);
   free(st);
@@ -962,6 +978,9 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
   int mixer = 1;
   int delay = 1;
   double delay_offset_ms = 0.0;
+  const char *drift_name = NULL;
+  long drift_card = -1;
+  double drift_mult = 1.0;
   st_pcm_t *st;
   int err;
 
@@ -971,6 +990,30 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
     const char *id;
     if (snd_config_get_id(n, &id) < 0) continue;
     if (st_cfg_boilerplate(id)) continue;
+
+    /* drift { name "Drift compensator" card 1 mult 1 }, as the switch plugin takes it. */
+    if (!strcmp(id, "drift")) {
+      snd_config_iterator_t j, jnext;
+      if (snd_config_get_type(n) != SND_CONFIG_TYPE_COMPOUND) {
+        SNDERR("%s: drift must be a compound { name card mult }", T);
+        return -EINVAL;
+      }
+      snd_config_for_each(j, jnext, n) {
+        snd_config_t *m = snd_config_iterator_entry(j);
+        const char *mid;
+        if (snd_config_get_id(m, &mid) < 0) continue;
+        err = 0;
+        if (st_cfg_str(mid, "name", m, T, &drift_name, &err) ||
+            st_cfg_int(mid, "card", m, T, &drift_card, &err) ||
+            st_cfg_real(mid, "mult", m, T, &drift_mult, &err)) {
+          if (err < 0) return err;
+        } else {
+          SNDERR("%s: unknown field drift.%s", T, mid);
+          return -EINVAL;
+        }
+      }
+      continue;
+    }
 
     err = 0;
     if (st_cfg_str(id, "host", n, T, &host, &err) || st_cfg_int(id, "port", n, T, &port, &err) ||
@@ -1034,6 +1077,27 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
   st->mixer = mixer;
   st->delay = delay;
   st->delay_offset_ms = delay_offset_ms;
+  st->drift_ratio = 1.0;
+  st->drift_mult = drift_mult;
+  if (drift_name) {
+    /* The PLL control of the card this output stands in for: whoever disciplines that clock
+     * disciplines this one. Not fatal, a missing control leaves the rate untrimmed. */
+    char ctl_name[32];
+    snprintf(ctl_name, sizeof(ctl_name), drift_card >= 0 ? "hw:%ld" : "default", drift_card);
+    if (snd_ctl_open(&st->drift_ctl, ctl_name, 0) < 0 || snd_ctl_elem_value_malloc(&st->drift_val) < 0) {
+      SNDERR("%s: cannot open %s for the drift control — the rate is not trimmed", T, ctl_name);
+      if (st->drift_ctl) snd_ctl_close(st->drift_ctl);
+      st->drift_ctl = NULL;
+    } else {
+      snd_ctl_elem_value_set_interface(st->drift_val, SND_CTL_ELEM_IFACE_MIXER);
+      snd_ctl_elem_value_set_name(st->drift_val, drift_name);
+      if (snd_ctl_elem_read(st->drift_ctl, st->drift_val) < 0) {
+        SNDERR("%s: no control '%s' on %s — the rate is not trimmed", T, drift_name, ctl_name);
+        snd_ctl_close(st->drift_ctl);
+        st->drift_ctl = NULL;
+      }
+    }
+  }
   st->instance = new_instance_id(st);
   st->port = port;
   st->max_lead = ASSUMED_MAX_LEAD;
@@ -1081,6 +1145,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
 
 err_out:
   /* Before ioplug_create succeeds nothing will ever call close() for us. */
+  if (st->drift_ctl) snd_ctl_close(st->drift_ctl);
+  if (st->drift_val) snd_ctl_elem_value_free(st->drift_val);
   if (st->timer_fd >= 0) close(st->timer_fd);
   if (st->wake_fd >= 0) close(st->wake_fd);
   if (st->lock_fd >= 0) close(st->lock_fd);
