@@ -104,6 +104,8 @@ typedef struct {
   long encoding;   /* ST_ENC_PCM or ST_ENC_VORBIS */
   double quality;  /* Vorbis VBR quality, -0.1 .. 1.0 */
   int mixer;       /* 0: the device leaves this stream's level alone (see `mixer` in the conf) */
+  int delay;              /* snd_pcm_delay() counts the way to the device too (see `delay`) */
+  double delay_offset_ms; /* added to that, for what this end cannot see */
   int parked;        /* the device closed the idle link; reconnect when audio flows again */
   uint64_t instance; /* this open, across its reconnections: the HELLO's instance id */
 
@@ -136,7 +138,7 @@ typedef struct {
   double frac;            /* sub-frame remainder, so the average release rate is exact */
 
   uint64_t sent_pcm;    /* frames released on THIS link — this is what goes on the wire */
-  int64_t lead_frames;  /* what the device last reported, for snd_pcm_delay() */
+  double rtt_us;        /* the link's round trip without queueing: TCP_INFO's, low-tracked */
   snd_pcm_uframes_t hw_ptr;
   snd_pcm_uframes_t min_avail;
   snd_pcm_uframes_t boundary;
@@ -169,10 +171,17 @@ static uint64_t mono_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* Only feeds snd_pcm_delay(). Nothing here servos on the lead; the device does that itself. */
-static void apply_status(st_pcm_t *st, const uint8_t *p) {
-  if (st_get_u32(p + ST_STATUS_O_FLAGS) & ST_STATUS_F_LEAD)
-    st->lead_frames = (int32_t)st_get_u32(p + ST_STATUS_O_LEAD);
+/* The link's round trip, for snd_pcm_delay(). tcpi_rtt carries the queueing of the moment, a busy
+ * sender's included, and moves by milliseconds; the trip itself is its floor. So a lower reading is
+ * taken at once and a higher one over about 20 s, and the value outlives the link: a reconnect does
+ * not change how far away the device is. (tcpi_min_rtt would say it directly, from Linux 4.6.) */
+static void read_rtt(st_pcm_t *st) {
+  struct tcp_info ti;
+  socklen_t len = sizeof(ti);
+  if (getsockopt(st->sk_fd, IPPROTO_TCP, TCP_INFO, &ti, &len) < 0 || !ti.tcpi_rtt) return;
+  const double v = (double)ti.tcpi_rtt;
+  if (st->rtt_us == 0.0 || v < st->rtt_us) st->rtt_us = v;
+  else st->rtt_us += (v - st->rtt_us) * (double)st->tick_ns / 20e9;
 }
 
 /* Runs on the audio path, so it must not block. 0 while the link is up, -1 once it has gone, or 1
@@ -197,8 +206,6 @@ static int pump_rx(st_pcm_t *st) {
         return 0;
       }
       if (st->rx_len - off < ST_NET_HEADER_BYTES + len) break;
-      const uint8_t *pl = h + ST_NET_HEADER_BYTES;
-      if (st_header_type(h) == ST_MSG_STATUS && len >= ST_STATUS_BYTES) apply_status(st, pl);
       if (st_header_type(h) == ST_MSG_BYE) return 1; /* idle too long: the device let us go */
       off += ST_NET_HEADER_BYTES + len;
     }
@@ -460,7 +467,6 @@ static void *link_thread(void *arg) {
 /* What one connection knew, forgotten: the next one starts from nothing. */
 static void link_clear(st_pcm_t *st) {
   st->declared = 0;
-  st->lead_frames = 0;
   st->rx_len = 0;
   st->tx_frames = 0;
 }
@@ -586,6 +592,7 @@ static void advance(st_pcm_t *st, uint64_t now) {
   if (st->sk_fd >= 0 && now >= st->rx_next_ns) {
     st->rx_next_ns = now + st->tick_ns;
     const int rx = pump_rx(st);
+    if (rx == 0) read_rtt(st);
     if (rx < 0) link_drop(st);
     else if (rx > 0) link_park(st);
   }
@@ -728,6 +735,7 @@ static int st_prepare(snd_pcm_ioplug_t *io) {
   st->sample_bytes = st_fmt_bytes(st->wire_fmt);
   st->pcm_rate = io->rate ? io->rate : ST_DEFAULT_RATE;
   st->catchup_ns = 2ull * io->period_size * 1000000000ull / st->pcm_rate;
+  st->burst_frames = burst_frames(st); /* snd_pcm_delay() asks for it before start */
   if (st->catchup_ns < (uint64_t)MIN_CATCHUP_NS) st->catchup_ns = (uint64_t)MIN_CATCHUP_NS;
 
 #ifdef ST_HAVE_VORBIS
@@ -782,15 +790,29 @@ static int st_poll_revents(snd_pcm_ioplug_t *io, struct pollfd *pfd, unsigned in
   return 0;
 }
 
+/* How much later than its release a frame reaches the device's input, in the application's frames.
+ *
+ * The device's alignment delay is not part of it: local capture is held back by the same amount, so
+ * on the device's axis a frame is heard the moment its message arrived. A message goes out once its
+ * last frame is released, so its first frame waits one whole message for the others; the device
+ * places that first frame at the arrival, and every later one follows it at the stream's rate. So
+ * each frame is heard one message and the trip after its release. */
+static double path_delay_frames(const st_pcm_t *st) {
+  const double rate = (double)st->pcm_rate;
+  /* Whether or not the link is up at the moment: a player resyncs on a step in the delay. */
+  const unsigned int msg = st->encoding == ST_ENC_VORBIS ? ST_PACKET_FRAMES : st->burst_frames;
+  double d = (double)msg + rate * st->rtt_us / 2e6 + rate * st->delay_offset_ms / 1e3;
+  return d > 0.0 ? d : 0.0;
+}
+
 static int st_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp) {
   st_pcm_t *st = io->private_data;
   advance(st, mono_ns());
-  /* Written but not yet sent, plus what the device says is ahead of playout — the latter on the
-   * card's axis, so scale it into the application's frames. */
-  snd_pcm_sframes_t queued = (snd_pcm_sframes_t)snd_pcm_ioplug_hw_avail(io, st->hw_ptr, io->appl_ptr);
-  double flight = st->lead_frames > 0 ? (double)st->lead_frames : 0.0;
-  if (st->rate) flight = flight * st->pcm_rate / st->rate;
-  *delayp = queued + (snd_pcm_sframes_t)flight;
+  /* Written but not yet released, as a hw PCM reports it; with `delay` the way to the device too,
+   * so a player that keeps time by snd_pcm_delay() lands in step with a sound card. */
+  snd_pcm_sframes_t d = (snd_pcm_sframes_t)snd_pcm_ioplug_hw_avail(io, st->hw_ptr, io->appl_ptr);
+  if (st->delay) d += (snd_pcm_sframes_t)(path_delay_frames(st) + 0.5);
+  *delayp = d;
   return 0;
 }
 
@@ -913,6 +935,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
   long encoding = ST_ENC_PCM;
   double quality = 0.4; /* Vorbis VBR: roughly 128 kbps at 44.1 kHz stereo */
   int mixer = 1;
+  int delay = 1;
+  double delay_offset_ms = 0.0;
   st_pcm_t *st;
   int err;
 
@@ -930,6 +954,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
         st_cfg_int(id, "channels", n, T, &channels, &err) ||
         st_cfg_real(id, "quality", n, T, &quality, &err) ||
         st_cfg_bool(id, "mixer", n, T, &mixer, &err) ||
+        st_cfg_bool(id, "delay", n, T, &delay, &err) ||
+        st_cfg_real(id, "delay_offset_ms", n, T, &delay_offset_ms, &err) ||
         st_cfg_str(id, "encoding", n, T, &enc, &err)) {
       if (err < 0) return err;
     } else {
@@ -981,6 +1007,8 @@ SND_PCM_PLUGIN_DEFINE_FUNC(soundtester) {
   st->encoding = encoding;
   st->quality = quality;
   st->mixer = mixer;
+  st->delay = delay;
+  st->delay_offset_ms = delay_offset_ms;
   st->instance = new_instance_id(st);
   st->port = port;
   st->max_lead = ASSUMED_MAX_LEAD;
