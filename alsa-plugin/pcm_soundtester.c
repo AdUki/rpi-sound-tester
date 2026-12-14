@@ -139,6 +139,8 @@ typedef struct {
 
   uint64_t sent_pcm;    /* frames released on THIS link — this is what goes on the wire */
   double rtt_us;        /* the link's round trip without queueing: TCP_INFO's, low-tracked */
+  double send_late;     /* how long after its last frame's release a burst went out, in frames */
+  int send_late_known;
   snd_pcm_uframes_t hw_ptr;
   snd_pcm_uframes_t min_avail;
   snd_pcm_uframes_t boundary;
@@ -580,6 +582,19 @@ static void link_stop(st_pcm_t *st) {
 
 /* ---- the clock: release as many frames as it has advanced ------------------------------- */
 
+/* A burst goes out from whichever call finds its last frame released: a writer that blocks wakes
+ * once a period, so a burst leaves up to a period after it is complete, by a phase the stream's
+ * start decides. The device hears it that much later. `late` is the clock's run past the burst's
+ * last frame when it went, in frames: what was released after it in the same step. */
+static void note_send_late(st_pcm_t *st, double late) {
+  if (!st->send_late_known) {
+    st->send_late = late;
+    st->send_late_known = 1;
+  } else {
+    st->send_late += (late - st->send_late) / 16.0;
+  }
+}
+
 /* hw_ptr is a function of the monotonic clock and of nothing else — in particular not of anything
  * having polled us. Every callback that reports a position calls this first. */
 static void advance(st_pcm_t *st, uint64_t now) {
@@ -604,7 +619,9 @@ static void advance(st_pcm_t *st, uint64_t now) {
 
   uint64_t dt = now > st->last_tick_ns ? now - st->last_tick_ns : 0;
   st->last_tick_ns = now;
-  if (dt > st->catchup_ns) dt = st->catchup_ns;
+  /* A capped step releases frames later than they were due: no measure of how late bursts go. */
+  const int capped = dt > st->catchup_ns;
+  if (capped) dt = st->catchup_ns;
 
   /* Elapsed time in, frames out, at the application's own rate. */
   double due = (double)dt * 1e-9 * (double)st->pcm_rate + st->frac;
@@ -642,10 +659,13 @@ static void advance(st_pcm_t *st, uint64_t now) {
     /* areas[0].step is bits per FRAME for an interleaved buffer. */
     const uint8_t *src = (const uint8_t *)a->addr + (a->first + a->step * off) / 8;
 
+    const int completes = st->sk_fd >= 0 && st->encoding != ST_ENC_VORBIS &&
+                          st->tx_frames + chunk >= st->burst_frames;
     if (st->sk_fd >= 0) {
       const int err = st->encoding == ST_ENC_VORBIS ? encode_and_send(st, src, chunk)
                                                     : queue_pcm(st, src, chunk);
       if (err < 0) link_drop(st);
+      else if (completes && !capped && !st->xrun) note_send_late(st, (double)(want - chunk) + st->frac);
     }
 
     st->sent_pcm += chunk;
@@ -725,6 +745,8 @@ static int st_prepare(snd_pcm_ioplug_t *io) {
   st->frac = 0.0;
   st->last_tick_ns = mono_ns();
   st->declared = 0; /* a new stream, even over a socket that was already open */
+  st->send_late_known = 0; /* a new start, a new phase */
+  st->send_late = 0.0;
 
   switch (io->format) {
     case SND_PCM_FORMAT_S16_LE: st->wire_fmt = ST_FMT_S16_LE; break;
@@ -794,14 +816,16 @@ static int st_poll_revents(snd_pcm_ioplug_t *io, struct pollfd *pfd, unsigned in
  *
  * The device's alignment delay is not part of it: local capture is held back by the same amount, so
  * on the device's axis a frame is heard the moment its message arrived. A message goes out once its
- * last frame is released, so its first frame waits one whole message for the others; the device
- * places that first frame at the arrival, and every later one follows it at the stream's rate. So
- * each frame is heard one message and the trip after its release. */
+ * last frame is released, so its first frame waits one whole message for the others, and then as
+ * long again as the next call into the plugin takes to come; the device places that first frame at
+ * the arrival, and every later one follows it at the stream's rate. So each frame is heard one
+ * message, the send's lateness and the trip after its release. */
 static double path_delay_frames(const st_pcm_t *st) {
   const double rate = (double)st->pcm_rate;
   /* Whether or not the link is up at the moment: a player resyncs on a step in the delay. */
   const unsigned int msg = st->encoding == ST_ENC_VORBIS ? ST_PACKET_FRAMES : st->burst_frames;
-  double d = (double)msg + rate * st->rtt_us / 2e6 + rate * st->delay_offset_ms / 1e3;
+  const double late = st->encoding == ST_ENC_VORBIS ? 0.0 : st->send_late;
+  double d = (double)msg + late + rate * st->rtt_us / 2e6 + rate * st->delay_offset_ms / 1e3;
   return d > 0.0 ? d : 0.0;
 }
 
