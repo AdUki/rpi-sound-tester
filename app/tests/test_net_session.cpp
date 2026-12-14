@@ -565,6 +565,36 @@ void test_a_feed_lands_the_delay_ahead_of_playout() {
   CHECK(!feed.behind());
 }
 
+// The card captured the anchor's index a block and the driver's backlog before the anchor was
+// stamped, so a packet goes that much past the anchor's estimate: where an analog input that heard
+// the same instant lands.
+void test_a_feed_lands_the_capture_lag_later() {
+  Control ctl;
+  NetAudioServer net(ctl, kRate, kTestPeriod);
+  constexpr uint64_t kNow = 1000000;
+  constexpr uint32_t kDelay = 96000;
+  constexpr uint32_t kLag = 1100;
+  ctl.net.delay_frames.store(kDelay);
+  ctl.capture_lag.store(kLag);
+  ctl.anchor.publish(kNow, mono_ns());
+  std::vector<float> live(1024 * channels().total()), ring(1024 * channels().total());
+  net.read_block(kNow, 1024, kDelay, live.data(), ring.data());
+
+  const int base = net.claim_channels(ST_HELLO_ANY_CHANNEL, "10.0.0.1", 1);
+  NetAudioServer::Feed feed(net);
+  std::string err;
+  CHECK(feed.configure(base, 1, static_cast<unsigned>(kRate), &err));
+  std::vector<float> il(4096, 0.25f);
+  for (int i = 0; i < 4; ++i) feed.push(il.data(), 4096, false);
+
+  const auto st = net.status();
+  CHECK(st[0].frames_received > 0);
+  CHECK(st[0].write_end >= kNow + kDelay + kLag + st[0].frames_received);
+  CHECK(st[0].write_end <= kNow + kDelay + kLag + st[0].frames_received + 2048);
+  // Measured against the same position, the lead still holds the delay alone.
+  CHECK(!feed.behind());
+}
+
 // underruns: a run that runs dry while it is streaming, judged once per run so both halves of a
 // pair always agree, with underrun_events counting where each dry spell starts. A sender that
 // simply stops (pause, a PCM held open and silent) adds nothing.
@@ -1086,6 +1116,7 @@ int main() {
   test_underruns_count_only_while_streaming_and_once_per_run();
   test_a_channel_reports_its_connection_and_last_audio();
   test_a_channel_is_only_in_use_once_it_has_been();
+  test_a_feed_lands_the_capture_lag_later();
   test_a_free_channel_can_be_forgotten();
   test_a_long_free_channel_is_forgotten();
   test_a_mixer_follows_its_sender_onto_the_whole_run();
