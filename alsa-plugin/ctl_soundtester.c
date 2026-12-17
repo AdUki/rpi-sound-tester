@@ -174,8 +174,8 @@ static int st_read_event(snd_ctl_ext_t *ext, snd_ctl_elem_id_t *id, unsigned int
   c->pending &= ~(1u << which);
   c->pending_info &= ~(1u << which);
   st_elem_list(ext, which, id);
-  snd_ctl_elem_id_set_numid(id, 0);
-  return 0;
+  snd_ctl_elem_id_set_numid(id, which + 1); /* as alsa-lib numbers them when it lists them */
+  return 1; /* one event; alsa-lib takes 0 for "none left" and drops it */
 }
 
 static int st_poll_descriptors_count(snd_ctl_ext_t *ext ATTRIBUTE_UNUSED) { return 1; }
