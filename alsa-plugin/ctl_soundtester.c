@@ -17,6 +17,7 @@
 #include <alsa/asoundlib.h>
 #include <alsa/control_external.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 
 #include "plugin_common.h"
 
@@ -37,6 +38,7 @@ typedef struct {
   int32_t gain_cdb;
   int mute;
   int bypass;                /* `mixer off` on the sender: the elements go inactive */
+  int dead;                  /* the device closed the link: fd is no longer the socket */
   unsigned int pending;      /* element bits whose VALUE the device changed under us */
   unsigned int pending_info; /* element bits whose ATTRIBUTES changed (active <-> inactive) */
 } st_ctl_t;
@@ -56,15 +58,32 @@ static int32_t vol_to_cdb(const st_ctl_t *c, long vol) {
   return c->gain_min_cdb + (int32_t)((vol * (c->gain_max_cdb - c->gain_min_cdb)) / VOL_MAX);
 }
 
+/* The device closed the link (its daemon restarted, it lost power). The mixer keeps the values
+ * it last heard and every write fails from here on. The socket stays readable at its end, and a
+ * caller that watches the descriptor - it took the number at open - would spin on that, so an
+ * eventfd nobody writes to goes under the same number. */
+static void link_dead(st_ctl_t *c) {
+  const int quiet = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (quiet >= 0) {
+    dup2(quiet, c->fd);
+    close(quiet);
+  }
+  c->dead = 1;
+}
+
 /* Runs on the mixer's poll path, so it must not block. */
 static void pump(st_ctl_t *c) {
-  for (;;) {
+  while (!c->dead) {
     struct pollfd pfd = {c->fd, POLLIN, 0};
     if (poll(&pfd, 1, 0) <= 0) return;
     uint8_t pl[64];
     uint32_t len = 0;
-    if (st_read_msg(c->fd, pl, sizeof(pl), &len, 100) != ST_MSG_MIX) continue;
-    if (len < ST_MIX_BYTES) continue;
+    const int type = st_read_msg(c->fd, pl, sizeof(pl), &len, 100);
+    if (type < 0) {
+      link_dead(c);
+      return;
+    }
+    if (type != ST_MSG_MIX || len < ST_MIX_BYTES) continue;
     int32_t g = (int32_t)st_get_u32(pl + ST_MIX_O_GAIN);
     int m = st_get_u32(pl + ST_MIX_O_MUTE) != 0;
     int b = (st_get_u32(pl + ST_MIX_O_FLAGS) & ST_MIX_ST_BYPASS) != 0;
@@ -79,6 +98,7 @@ static void pump(st_ctl_t *c) {
 }
 
 static int push(st_ctl_t *c, unsigned int mask) {
+  if (c->dead) return -EIO;
   uint8_t p[ST_SET_MIX_BYTES];
   memset(p, 0, sizeof(p));
   st_put_u32(p + ST_SETMIX_O_MASK, mask);
@@ -92,7 +112,7 @@ static int push(st_ctl_t *c, unsigned int mask) {
 static void st_close(snd_ctl_ext_t *ext) {
   st_ctl_t *c = ext->private_data;
   if (c->fd >= 0) {
-    st_send_msg(c->fd, ST_MSG_BYE, NULL, 0, 1000);
+    if (!c->dead) st_send_msg(c->fd, ST_MSG_BYE, NULL, 0, 1000);
     close(c->fd);
   }
   free(c);
